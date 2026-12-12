@@ -669,6 +669,7 @@ mod tests {
             artifact_out: None,
             snapshot: None,
             after: None,
+            force: false,
             native_argv: Vec::new(),
         }
     }

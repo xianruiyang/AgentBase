@@ -4,12 +4,12 @@ mod scc;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{self, OpenOptions},
     io::{self, Cursor, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 use fs2::FileExt;
@@ -17,10 +17,13 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use srcq_core::{
     codec::write_yaml_document,
-    process::{run, CancellationToken, PreparedOutput, ProcessRequest, StdinMode},
+    process::{
+        run, run_rg_passthrough, CancellationToken, PreparedOutput, ProcessError, ProcessRequest,
+        RgResources, StdinMode,
+    },
 };
 
-use crate::{GatewayBackend, GatewayCommand, GatewayOperation};
+use crate::{rg_cost, GatewayBackend, GatewayCommand, GatewayOperation};
 use srcq_core::invocation::OutputFormat;
 
 const MAX_STDOUT_BYTES: u64 = 256 * 1024 * 1024;
@@ -124,6 +127,7 @@ struct Captured {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     native_exit: i32,
+    elapsed: Duration,
 }
 
 #[derive(Debug)]
@@ -165,6 +169,93 @@ pub fn execute_continuation(handle: &str) -> i32 {
             error.code
         }
     }
+}
+
+pub(crate) fn select_unique_rg_file(directory: &Path, glob: &OsStr) -> Result<PathBuf, i32> {
+    unique_rg_file(directory, glob).map_err(|error| {
+        eprintln!("srcq read: {error}");
+        error.code
+    })
+}
+
+fn unique_rg_file(directory: &Path, glob: &OsStr) -> Result<PathBuf, GatewayError> {
+    const MAX_DIAGNOSTIC_CHARS: usize = 240;
+
+    let cwd = std::env::current_dir()
+        .map_err(|error| GatewayError::io("cannot read current directory", error))?;
+    let directory = std::path::absolute(directory)
+        .map_err(|error| GatewayError::io("cannot resolve --dir", error))?;
+    let metadata = fs::metadata(&directory).map_err(|error| {
+        GatewayError::io(
+            &format!("cannot access directory {}", directory.display()),
+            error,
+        )
+    })?;
+    if !metadata.is_dir() {
+        return Err(GatewayError::input(format!(
+            "--dir must be a directory: {}",
+            directory.display()
+        )));
+    }
+
+    let mut filter = OsString::from("--glob=");
+    filter.push(glob);
+    let engine = resolve_engine(GatewayBackend::Rg, None)?;
+    let args = vec![
+        "--no-config".into(),
+        "--files".into(),
+        "--null".into(),
+        "--color=never".into(),
+        filter,
+        "--".into(),
+        directory.into_os_string(),
+    ];
+    let plan = rg_cost::preflight(&engine, &cwd, &args);
+    let captured = apply_rg_cost(plan.estimate, false, |limit| {
+        let started = Instant::now();
+        let result = run_native(true, &engine, &cwd, args, limit)?;
+        plan.record(started.elapsed(), result.native_exit);
+        Ok(result)
+    })?;
+    write_native_stderr(&captured.stderr, false, MAX_DIAGNOSTIC_CHARS)?;
+    match (captured.native_exit, captured.stdout.is_empty()) {
+        (0 | 1, true) => {
+            return Err(GatewayError {
+                message: "no files match the directory and glob".to_owned(),
+                code: 1,
+            })
+        }
+        (0, false) => {}
+        (code, _) => {
+            return Err(GatewayError {
+                message: format!("file query failed (rg exit {code})"),
+                code,
+            })
+        }
+    }
+
+    let records = decode_native_paths(&captured.stdout)?
+        .strip_suffix('\0')
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| {
+            GatewayError::conversion(
+                "cannot read file query result",
+                "incomplete native path records",
+            )
+        })?;
+    let count = records.split('\0').count();
+    if count != 1 {
+        let candidates = records
+            .split('\0')
+            .take(5)
+            .map(|path| truncate_chars(path, MAX_DIAGNOSTIC_CHARS))
+            .collect::<Vec<_>>()
+            .join("\n  ");
+        return Err(GatewayError::input(format!(
+            "multiple files match the directory and glob ({count} total). Narrow the glob.\n  {candidates}"
+        )));
+    }
+    Ok(cwd.join(records))
 }
 
 fn execute_inner(command: &GatewayCommand) -> Result<i32, GatewayError> {
@@ -280,8 +371,14 @@ fn execute_defaults(
         &command.view,
         command.artifact_out.is_some(),
     )?;
-    let injected = injected_argv(command.backend, mode, &command.native_argv);
-    let effective = effective_argv(&command.native_argv, &injected);
+    let mut injected = injected_argv(command.backend, mode, &command.native_argv);
+    let mut effective = effective_argv(command.backend, &command.native_argv, &injected);
+    if command.backend == GatewayBackend::Rg {
+        injected.extend(RgResources::prepare_argv(
+            &mut effective,
+            &StdinMode::Inherit,
+        ));
+    }
     let value = json!({
         "_sgy":{"schema":"sgy.query.defaults/v1","backend":backend_name(command.backend)},
         "engine":engine,
@@ -311,6 +408,91 @@ fn execute_defaults(
 }
 
 fn execute_query(command: &GatewayCommand, engine: &Path, cwd: &Path) -> Result<i32, GatewayError> {
+    if command.backend != GatewayBackend::Rg
+        || command.snapshot.is_some()
+        || command.after.is_some()
+    {
+        return execute_query_inner(command, engine, cwd, None, true, &mut false);
+    }
+    let plan = rg_cost::preflight(engine, cwd, &command.native_argv);
+    apply_rg_cost(plan.estimate, command.force, |scan_limit| {
+        let started = Instant::now();
+        let mut replayed = false;
+        let allow_replay = command.force || plan.estimate != rg_cost::Estimate::ScopeLimited;
+        let result = execute_query_inner(
+            command,
+            engine,
+            cwd,
+            scan_limit,
+            allow_replay,
+            &mut replayed,
+        );
+        if !replayed {
+            if let Ok(exit) = &result {
+                plan.record(started.elapsed(), *exit);
+            }
+        }
+        result
+    })
+}
+
+fn apply_rg_cost<T>(
+    estimate: rg_cost::Estimate,
+    force: bool,
+    execute: impl FnOnce(Option<Duration>) -> Result<T, GatewayError>,
+) -> Result<T, GatewayError> {
+    let scoped = matches!(estimate, rg_cost::Estimate::ScopeSeconds(_));
+    let scan_limit = (!force).then_some(rg_cost::SCAN_TIMEOUT);
+    let notice = match estimate {
+        rg_cost::Estimate::Exempt => None,
+        rg_cost::Estimate::ScopeLimited if force => Some("@cost unknown (forced)"),
+        rg_cost::Estimate::ScopeLimited => Some("@cost scan<=60s"),
+        rg_cost::Estimate::TimedOut if force => Some("@cost timeout (forced)"),
+        rg_cost::Estimate::TimedOut => {
+            return Err(GatewayError {
+                message: "@cost ? timeout; blocked; use srcq query rg exec --force -- <rg args>"
+                    .into(),
+                code: 123,
+            });
+        }
+        rg_cost::Estimate::Seconds(seconds) | rg_cost::Estimate::ScopeSeconds(seconds)
+            if seconds.is_finite() && seconds >= 0.0 =>
+        {
+            if seconds > 60.0 && !force {
+                return Err(GatewayError {
+                    message: format!(
+                        "@cost {}>60s; blocked; use srcq query rg exec --force -- <rg args>",
+                        if scoped { "~" } else { "" }
+                    ),
+                    code: 123,
+                });
+            }
+            if seconds > 60.0 {
+                Some(if scoped { "@cost ~>60s" } else { "@cost >60s" })
+            } else if seconds > 10.0 {
+                Some(if scoped { "@cost ~>10s" } else { "@cost >10s" })
+            } else {
+                None
+            }
+        }
+        _ => Some("@cost unknown (continuing)"),
+    };
+    if let Some(notice) = notice {
+        let mut stderr = io::stderr().lock();
+        let _ = writeln!(stderr, "{notice}");
+        let _ = stderr.flush();
+    }
+    execute(scan_limit)
+}
+
+fn execute_query_inner(
+    command: &GatewayCommand,
+    engine: &Path,
+    cwd: &Path,
+    scan_limit: Option<Duration>,
+    allow_replay: bool,
+    replayed: &mut bool,
+) -> Result<i32, GatewayError> {
     validate_view(command.backend, &command.view)?;
     let mode = classify(command.backend, &command.native_argv);
     validate_mode_view(
@@ -343,7 +525,13 @@ fn execute_query(command: &GatewayCommand, engine: &Path, cwd: &Path) -> Result<
                 "passthrough mode conflicts with view, snapshot, cursor, or artifact options",
             ));
         }
-        return execute_passthrough(engine, cwd, &command.native_argv);
+        return execute_passthrough(
+            command.backend,
+            engine,
+            cwd,
+            &command.native_argv,
+            scan_limit,
+        );
     }
     if mode.handling == Handling::Artifact {
         let Some(destination) = command.artifact_out.as_deref() else {
@@ -353,7 +541,13 @@ fn execute_query(command: &GatewayCommand, engine: &Path, cwd: &Path) -> Result<
             message: error.to_string(),
             code: error.wrapper_exit_code(),
         })?;
-        let captured = run_native(engine, cwd, command.native_argv.clone())?;
+        let captured = run_native(
+            command.backend == GatewayBackend::Rg,
+            engine,
+            cwd,
+            command.native_argv.clone(),
+            scan_limit,
+        )?;
         write_native_stderr(&captured.stderr, true, command.max_text_chars)?;
         let bytes = prepared
             .commit_from_reader(Cursor::new(&captured.stdout))
@@ -382,7 +576,13 @@ fn execute_query(command: &GatewayCommand, engine: &Path, cwd: &Path) -> Result<
                 message: error.to_string(),
                 code: error.wrapper_exit_code(),
             })?;
-        let captured = run_native(engine, cwd, command.native_argv.clone())?;
+        let captured = run_native(
+            command.backend == GatewayBackend::Rg,
+            engine,
+            cwd,
+            command.native_argv.clone(),
+            scan_limit,
+        )?;
         write_native_stderr(
             &captured.stderr,
             command.view == "raw" || prepared.is_some(),
@@ -423,6 +623,7 @@ fn execute_query(command: &GatewayCommand, engine: &Path, cwd: &Path) -> Result<
     let inferred_snapshot = command.after.as_deref().map(cursor_snapshot).transpose()?;
     let requested_snapshot = command.snapshot.as_deref().or(inferred_snapshot.as_deref());
     let fresh_snapshot = requested_snapshot.is_none();
+    let mut replay_limit = scan_limit;
     let mut snapshot = if let Some(id) = requested_snapshot {
         let loaded = load_snapshot(id)?;
         if loaded.query_fingerprint != query_fingerprint {
@@ -433,8 +634,15 @@ fn execute_query(command: &GatewayCommand, engine: &Path, cwd: &Path) -> Result<
         loaded
     } else {
         let injected = injected_argv(command.backend, mode, &command.native_argv);
-        let effective = effective_argv(&command.native_argv, &injected);
-        let captured = run_native(engine, cwd, effective)?;
+        let effective = effective_argv(command.backend, &command.native_argv, &injected);
+        let captured = run_native(
+            command.backend == GatewayBackend::Rg,
+            engine,
+            cwd,
+            effective,
+            scan_limit,
+        )?;
+        replay_limit = scan_limit.map(|limit| limit.saturating_sub(captured.elapsed));
         write_native_stderr(&captured.stderr, false, command.max_text_chars)?;
         create_snapshot(
             command.backend,
@@ -488,10 +696,19 @@ fn execute_query(command: &GatewayCommand, engine: &Path, cwd: &Path) -> Result<
     let projection = match projection_result {
         Ok(projection) => projection,
         Err(error) => {
-            if let Some(exit) =
-                try_model_native_fallback(command, mode, engine, cwd, &snapshot, fresh_snapshot)?
-            {
-                return Ok(exit);
+            if fresh_snapshot {
+                if let Some(exit) = try_model_native_fallback(
+                    command,
+                    mode,
+                    engine,
+                    cwd,
+                    &snapshot,
+                    allow_replay,
+                    replay_limit,
+                )? {
+                    *replayed = true;
+                    return Ok(exit);
+                }
             }
             return Err(GatewayError::conversion(
                 "cannot convert native query output",
@@ -1248,11 +1465,20 @@ fn injected_argv(backend: GatewayBackend, mode: Mode, args: &[OsString]) -> Vec<
     }
 }
 
-fn effective_argv(user: &[OsString], injected: &[OsString]) -> Vec<OsString> {
-    let insertion = user
-        .iter()
-        .position(|arg| arg == "--")
-        .unwrap_or(user.len());
+fn effective_argv(
+    backend: GatewayBackend,
+    user: &[OsString],
+    injected: &[OsString],
+) -> Vec<OsString> {
+    let insertion = if backend == GatewayBackend::Rg {
+        let Some(insertion) = RgResources::injection_index(user) else {
+            return user.to_vec();
+        };
+        Some(insertion)
+    } else {
+        user.iter().position(|arg| arg == "--")
+    }
+    .unwrap_or(user.len());
     let mut effective = Vec::with_capacity(user.len() + injected.len());
     effective.extend_from_slice(&user[..insertion]);
     effective.extend_from_slice(injected);
@@ -1260,7 +1486,18 @@ fn effective_argv(user: &[OsString], injected: &[OsString]) -> Vec<OsString> {
     effective
 }
 
-fn run_native(engine: &Path, cwd: &Path, args: Vec<OsString>) -> Result<Captured, GatewayError> {
+fn run_native(
+    rg_resources: bool,
+    engine: &Path,
+    cwd: &Path,
+    args: Vec<OsString>,
+    scan_limit: Option<Duration>,
+) -> Result<Captured, GatewayError> {
+    if scan_limit == Some(Duration::ZERO) {
+        return Err(gateway_native_error(ProcessError::Timeout {
+            timeout: rg_cost::SCAN_TIMEOUT,
+        }));
+    }
     let mut request = ProcessRequest::new(engine, cwd);
     request.args = args;
     request.stdin = StdinMode::Inherit;
@@ -1268,7 +1505,24 @@ fn run_native(engine: &Path, cwd: &Path, args: Vec<OsString>) -> Result<Captured
     request.cancellation = CancellationToken::new();
     request.max_stdout_bytes = Some(MAX_STDOUT_BYTES);
     request.max_stderr_bytes = Some(MAX_STDERR_BYTES);
-    let outcome = run(request).map_err(|error| GatewayError::io("native process failed", error))?;
+    request.timeout = scan_limit;
+    let (outcome, elapsed) = (|| {
+        // Ordinary scan queueing precedes the native run budget.
+        let _resources = rg_resources
+            .then(|| {
+                RgResources::acquire(
+                    &mut request.args,
+                    &request.stdin,
+                    &request.cancellation,
+                    None,
+                )
+            })
+            .transpose()?;
+        let started = Instant::now();
+        let outcome = run(request)?;
+        Ok((outcome, started.elapsed()))
+    })()
+    .map_err(gateway_native_error)?;
     Ok(Captured {
         stdout: outcome
             .output
@@ -1279,19 +1533,65 @@ fn run_native(engine: &Path, cwd: &Path, args: Vec<OsString>) -> Result<Captured
             .read_stderr()
             .map_err(|error| GatewayError::io("cannot read staged stderr", error))?,
         native_exit: outcome.exit_code(),
+        elapsed,
     })
 }
 
-fn execute_passthrough(engine: &Path, cwd: &Path, args: &[OsString]) -> Result<i32, GatewayError> {
-    let status = Command::new(engine)
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .map_err(|error| GatewayError::io("cannot start passthrough engine", error))?;
+fn gateway_native_error(error: ProcessError) -> GatewayError {
+    GatewayError {
+        code: error.wrapper_exit_code(),
+        message: if matches!(error, ProcessError::Timeout { .. }) {
+            "@cost scan timeout; incomplete; narrow root or use srcq query rg exec --force -- <rg args>"
+                .to_owned()
+        } else {
+            format!("native process failed: {error}")
+        },
+    }
+}
+
+fn execute_passthrough(
+    backend: GatewayBackend,
+    engine: &Path,
+    cwd: &Path,
+    args: &[OsString],
+    scan_limit: Option<Duration>,
+) -> Result<i32, GatewayError> {
+    let status = if backend == GatewayBackend::Rg {
+        run_rg_passthrough(engine, cwd, args.to_vec(), scan_limit).map_err(gateway_native_error)?
+    } else {
+        Command::new(engine)
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|error| GatewayError::io("cannot start passthrough engine", error))?
+    };
     Ok(status.code().unwrap_or(126))
+}
+
+fn rg_windows_glob_hint(line: &str) -> Option<String> {
+    let (reported_path, detail) = line
+        .strip_prefix("rg: ")?
+        .split_once(": IO error for operation on ")?;
+    let error = detail.strip_prefix(reported_path)?.strip_prefix(": ")?;
+    if !error.ends_with("(os error 123)") {
+        return None;
+    }
+
+    let path = Path::new(reported_path);
+    let pattern = path.file_name()?.to_str()?;
+    let directory = path.parent()?.to_str()?;
+    if !pattern.contains(['*', '?']) || directory.contains(['*', '?']) {
+        return None;
+    }
+    let directory = if directory.is_empty() { "." } else { directory };
+    Some(format!(
+        "Pass the Windows file pattern as --glob '{}' -- '{}'",
+        pattern.replace('\'', "''"),
+        directory.replace('\'', "''")
+    ))
 }
 
 fn write_native_stderr(bytes: &[u8], exact: bool, max_chars: usize) -> Result<(), GatewayError> {
@@ -1320,6 +1620,10 @@ fn write_native_stderr(bytes: &[u8], exact: bool, max_chars: usize) -> Result<()
     for line in lines.iter().take(8) {
         writeln!(stderr, "native: {}", truncate_chars(line, max_chars))
             .map_err(|error| GatewayError::io("cannot write bounded native stderr", error))?;
+        if let Some(hint) = rg_windows_glob_hint(line) {
+            writeln!(stderr, "srcq: {}", truncate_chars(&hint, max_chars))
+                .map_err(|error| GatewayError::io("cannot write glob hint", error))?;
+        }
     }
     if lines.len() > 8 {
         writeln!(stderr, "native: … {} more stderr lines", lines.len() - 8)
@@ -1331,7 +1635,7 @@ fn write_native_stderr(bytes: &[u8], exact: bool, max_chars: usize) -> Result<()
 }
 
 fn native_version(engine: &Path, cwd: &Path) -> Result<String, GatewayError> {
-    let captured = run_native(engine, cwd, vec![OsString::from("--version")])?;
+    let captured = run_native(false, engine, cwd, vec![OsString::from("--version")], None)?;
     String::from_utf8(captured.stdout)
         .map_err(|_| GatewayError::input("native --version was not UTF-8"))
 }
@@ -1359,11 +1663,11 @@ fn try_model_native_fallback(
     engine: &Path,
     cwd: &Path,
     snapshot: &Snapshot,
-    fresh_snapshot: bool,
+    allow_replay: bool,
+    scan_limit: Option<Duration>,
 ) -> Result<Option<i32>, GatewayError> {
     if command.output != OutputFormat::Model
         || command.receipt == "full"
-        || !fresh_snapshot
         || snapshot.stdout.is_empty()
     {
         return Ok(None);
@@ -1375,10 +1679,16 @@ fn try_model_native_fallback(
         return Ok(Some(snapshot.native_exit));
     }
 
-    if !replay_safe_after_projection_failure(mode) {
+    if !allow_replay || !replay_safe_after_projection_failure(mode) {
         return Ok(None);
     }
-    let captured = run_native(engine, cwd, command.native_argv.clone())?;
+    let captured = run_native(
+        command.backend == GatewayBackend::Rg,
+        engine,
+        cwd,
+        command.native_argv.clone(),
+        scan_limit,
+    )?;
     if std::str::from_utf8(&captured.stdout).is_err() || captured.stdout.contains(&0) {
         return Ok(None);
     }
@@ -1865,6 +2175,7 @@ fn load_continuation(handle: &str) -> Result<GatewayCommand, GatewayError> {
         artifact_out: None,
         snapshot: None,
         after: Some(cursor),
+        force: false,
         native_argv,
     })
 }
@@ -2173,13 +2484,19 @@ fn render_fd_model(
     (model, chosen.to_owned())
 }
 
+fn decode_native_paths(bytes: &[u8]) -> Result<&str, GatewayError> {
+    std::str::from_utf8(bytes).map_err(|_| GatewayError::input(
+        "native engine returned a non-UTF-8 path. Use --artifact-out and an explicit native byte mode",
+    ))
+}
+
 fn parse_nul_paths(bytes: &[u8]) -> Result<Vec<String>, GatewayError> {
     let mut paths = Vec::new();
-    for raw in bytes
-        .split(|byte| *byte == 0)
+    for raw in decode_native_paths(bytes)?
+        .split('\0')
         .filter(|value| !value.is_empty())
     {
-        let normalized = std::str::from_utf8(raw).map_err(|_| GatewayError::input("native engine returned a non-UTF-8 path; rerun with --artifact-out and an explicit native byte mode"))?.replace('\\', "/");
+        let normalized = raw.replace('\\', "/");
         paths.push(
             normalized
                 .strip_prefix("./")
@@ -3708,6 +4025,78 @@ fn emit_yaml(value: &Value) -> Result<(), GatewayError> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cost_guard_uses_strict_thresholds_and_force_runs_once() {
+        for (seconds, force, allowed) in [
+            (0.0, false, true),
+            (10.0, false, true),
+            (10.001, false, true),
+            (60.0, false, true),
+            (60.001, false, false),
+            (61.0, true, true),
+        ] {
+            for estimate in [
+                rg_cost::Estimate::Seconds(seconds),
+                rg_cost::Estimate::ScopeSeconds(seconds),
+            ] {
+                let calls = std::cell::Cell::new(0);
+                let result = apply_rg_cost(estimate, force, |scan_limit| {
+                    assert_eq!(scan_limit, (!force).then_some(rg_cost::SCAN_TIMEOUT));
+                    calls.set(calls.get() + 1);
+                    Ok(17)
+                });
+                assert_eq!(calls.get(), usize::from(allowed));
+                if allowed {
+                    assert_eq!(result.expect("allowed native execution"), 17);
+                } else {
+                    let error = result.expect_err("must refuse before native execution");
+                    assert_eq!(error.code, 123);
+                    assert!(error.message.contains("--force"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cost_guard_unknown_and_exempt_queries_continue_but_timeouts_require_force() {
+        for estimate in [
+            rg_cost::Estimate::Unknown,
+            rg_cost::Estimate::Exempt,
+            rg_cost::Estimate::Seconds(f64::NAN),
+            rg_cost::Estimate::Seconds(f64::INFINITY),
+            rg_cost::Estimate::Seconds(-1.0),
+        ] {
+            assert_eq!(
+                apply_rg_cost(estimate, false, Ok).expect("continue"),
+                Some(rg_cost::SCAN_TIMEOUT)
+            );
+        }
+        let error = apply_rg_cost(rg_cost::Estimate::TimedOut, false, |_| -> Result<(), _> {
+            panic!("the native search must not start after the estimate deadline")
+        })
+        .expect_err("unforced estimate timeout");
+        assert_eq!(error.code, 123);
+        assert!(error.message.starts_with("@cost ? timeout; blocked;"));
+        assert!(error.message.contains("query rg exec --force --"));
+        assert_eq!(
+            apply_rg_cost(rg_cost::Estimate::TimedOut, true, Ok)
+                .expect("force overrides estimate timeout"),
+            None
+        );
+    }
+
+    #[test]
+    fn cost_guard_limits_an_unpriced_wide_scan_unless_forced() {
+        assert_eq!(
+            apply_rg_cost(rg_cost::Estimate::ScopeLimited, false, Ok).expect("bounded scan"),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            apply_rg_cost(rg_cost::Estimate::ScopeLimited, true, Ok).expect("forced scan"),
+            None
+        );
+    }
+
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
     }
@@ -3798,6 +4187,7 @@ mod tests {
         assert_eq!(
             args(&["-F", "--json", "--color=never", "--", "-needle", "."]),
             effective_argv(
+                GatewayBackend::Rg,
                 &args(&["-F", "--", "-needle", "."]),
                 &args(&["--json", "--color=never"])
             )

@@ -9,8 +9,6 @@ $targetMatrix = Get-Content -LiteralPath (Join-Path $scriptDir "release-targets.
 $allowed = @(
     "MIT OR Apache-2.0"
     "Apache-2.0 OR MIT"
-    "MIT/Apache-2.0"
-    "Apache-2.0/MIT"
     "MIT"
     "Unlicense OR MIT"
     "BSD-2-Clause"
@@ -58,13 +56,15 @@ try {
         }
         $packages = foreach ($id in $reachable.Keys) {
             $package = $packageById[$id]
-            if (-not $package.source) { continue }
-            if ($package.license -notin $allowed) {
+            # Match the release packager. A vendored path dependency is still third party.
+            if (-not $package.source -and $id -cin $metadata.workspace_members) { continue }
+            $expression = (([string]$package.license).Replace('/', ' OR ') -replace '\s+', ' ').Trim()
+            if ($expression -cnotin $allowed) {
                 throw "$($package.name) $($package.version) has unreviewed license $($package.license) on $target"
             }
             $packageRoot = Split-Path -Parent $package.manifest_path
             $licenseFiles = @(Get-ChildItem -LiteralPath $packageRoot -File | Where-Object {
-                $_.Name.ToUpperInvariant() -match '^(LICENSE|LICENCE|COPYING|UNLICENSE|NOTICE)'
+                $_.Name.ToUpperInvariant() -match '^(LICENSE|LICENCE|COPYING|UNLICENSE|NOTICE|COPYRIGHT)'
             } | Sort-Object Name | Select-Object -ExpandProperty Name)
             if ($licenseFiles.Count -eq 0) {
                 throw "$($package.name) $($package.version) has no packaged license file on $target"

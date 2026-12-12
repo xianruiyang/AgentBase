@@ -1,0 +1,70 @@
+# Local source patch of crates.io command-group 5.0.1; see ../../docs/development.md.
+
+[package]
+edition = "2021"
+rust-version = "1.68.0"
+name = "command-group"
+version = "5.0.1"
+authors = ["Félix Saparelli <felix@passcod.name>"]
+exclude = [
+    "/bin",
+    "/.github",
+]
+autoexamples = false
+description = "Extension to Command to spawn in a process group"
+homepage = "https://github.com/watchexec/command-group"
+documentation = "https://docs.rs/command-group"
+keywords = [
+    "command",
+    "extension",
+    "process",
+    "group",
+]
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/watchexec/command-group"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies.async-trait]
+version = "0.1.74"
+optional = true
+
+[dependencies.tokio]
+version = "1.33.0"
+features = [
+    "io-util",
+    "macros",
+    "process",
+    "rt",
+]
+optional = true
+
+[features]
+default = []
+with-tokio = [
+    "async-trait",
+    "tokio",
+]
+
+[target."cfg(unix)".dependencies.nix]
+version = "0.27.1"
+features = [
+    "fs",
+    "poll",
+    "signal",
+]
+default-features = false
+
+[target."cfg(windows)".dependencies.winapi]
+version = "0.3.9"
+features = [
+    "impl-default",
+    "handleapi",
+    "ioapiset",
+    "jobapi2",
+    "libloaderapi",
+    "processthreadsapi",
+    "tlhelp32",
+    "winbase",
+]

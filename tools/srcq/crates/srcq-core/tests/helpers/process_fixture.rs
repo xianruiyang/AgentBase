@@ -5,7 +5,7 @@ use std::{
     path::Path,
     process::{self, Command},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 fn main() -> io::Result<()> {
@@ -35,13 +35,24 @@ fn main() -> io::Result<()> {
             let heartbeat = arguments.next().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "missing heartbeat path")
             })?;
-            Command::new(env::current_exe()?)
+            let mut leaf = Command::new(env::current_exe()?)
                 .arg("leaf")
                 .arg(&heartbeat)
                 .spawn()?;
-            loop {
-                thread::sleep(Duration::from_secs(1));
-            }
+            leaf.wait()?;
+            Ok(())
+        }
+        "own-tree" => {
+            let heartbeat = arguments.next().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "missing heartbeat path")
+            })?;
+            let mut request =
+                srcq_core::process::ProcessRequest::new(env::current_exe()?, env::current_dir()?);
+            request.args = vec!["tree".into(), heartbeat];
+            request.forward_stderr = false;
+            request.timeout = Some(Duration::from_secs(5));
+            srcq_core::process::run(request).map_err(io::Error::other)?;
+            Ok(())
         }
         "leaf" => {
             let heartbeat = arguments.next().ok_or_else(|| {
@@ -95,9 +106,16 @@ fn write_repeated(mut output: impl Write, byte: u8, bytes: usize) -> io::Result<
 
 fn heartbeat_loop(path: &Path) -> io::Result<()> {
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    loop {
+    let seconds = env::var("SRCQ_PROCESS_FIXTURE_HEARTBEAT_SECONDS")
+        .ok()
+        .and_then(|seconds| seconds.parse::<u64>().ok())
+        .unwrap_or(5)
+        .min(70);
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    while Instant::now() < deadline {
         file.write_all(b"x")?;
         file.flush()?;
         thread::sleep(Duration::from_millis(40));
     }
+    Ok(())
 }

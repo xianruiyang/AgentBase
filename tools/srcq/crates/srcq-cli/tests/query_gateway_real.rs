@@ -17,7 +17,10 @@ fn yaml(bytes: &[u8]) -> Value {
 
 fn srcq(cwd: &Path, local_app_data: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_srcq"));
-    command.current_dir(cwd).env("LOCALAPPDATA", local_app_data);
+    command
+        .current_dir(cwd)
+        .env("LOCALAPPDATA", local_app_data)
+        .env("USERPROFILE", local_app_data);
     command
 }
 
@@ -243,6 +246,7 @@ exit $LASTEXITCODE
         .current_dir(directory.path())
         .env("PATH", command_path)
         .env("LOCALAPPDATA", local.path())
+        .env("USERPROFILE", local.path())
         .output()
         .expect("PowerShell direct rg query");
     assert!(
@@ -634,6 +638,7 @@ fn short_model_continuation_restores_exact_argv_without_rescanning_scc() {
         .current_dir(directory.path())
         .env("PATH", command_path)
         .env("LOCALAPPDATA", local.path())
+        .env("USERPROFILE", local.path())
         .env("SRCQ_FIXTURE_VERSION", "scc version 99.0.0")
         .env("SRCQ_FIXTURE_SCC_PROTOCOL", "valid")
         .env("SRCQ_FIXTURE_INVOCATION_LOG", &log)
@@ -1196,7 +1201,13 @@ fn future_version_with_current_protocol_executes_and_projects() {
 fn changed_structured_output_falls_back_once_only_for_model_read_queries() {
     let directory = fixture();
     let local = tempfile::tempdir().expect("local app data");
-    let invocation_log = directory.path().join("invocations.log");
+    let invocation_log = local.path().join("invocations.log");
+    let actual_calls = || {
+        fs::read_to_string(&invocation_log)
+            .expect("invocation log")
+            .lines()
+            .count()
+    };
     let output = srcq(directory.path(), local.path())
         .args([
             "query",
@@ -1217,10 +1228,7 @@ fn changed_structured_output_falls_back_once_only_for_model_read_queries() {
     assert_eq!(output.stdout, b"future-protocol-record\n");
     assert!(String::from_utf8_lossy(&output.stderr).contains("bounded native output"));
     assert_eq!(
-        fs::read_to_string(&invocation_log)
-            .expect("invocation log")
-            .lines()
-            .count(),
+        actual_calls(),
         1,
         "the captured read result must be reused when it is already safe text"
     );
@@ -1247,13 +1255,7 @@ fn changed_structured_output_falls_back_once_only_for_model_read_queries() {
     assert_eq!(machine.status.code(), Some(124));
     assert!(String::from_utf8_lossy(&machine.stderr).contains("cannot convert native query output"));
     assert!(machine.stdout.is_empty());
-    assert_eq!(
-        fs::read_to_string(&invocation_log)
-            .expect("machine invocation log")
-            .lines()
-            .count(),
-        1
-    );
+    assert_eq!(actual_calls(), 1);
 }
 
 #[test]

@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "=0.4.10"
-serde_json = { version = "=1.0.150", features = ["arbitrary_precision", "preserve_order"] }
+serde_json = { version = "=1.0.157", features = ["arbitrary_precision", "preserve_order"] }
 srcq-cli = { path = "../crates/srcq-cli" }
 srcq-core = { path = "../crates/srcq-core" }
 tempfile = "=3.23.0"
@@ -51,3 +51,6 @@ bench = false
 
 [workspace]
 members = ["."]
+
+[patch.crates-io]
+command-group = { path = "../vendor/command-group" }

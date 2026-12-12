@@ -21,7 +21,9 @@ use serde_json::{json, Value};
 use srcq_core::config::{load_standard_config, resolve_settings};
 use srcq_core::engine::{discover_engine, EngineEnvironment, SystemEngineEnvironment};
 use srcq_core::invocation::{ExplicitOptions, OutputFormat};
-use srcq_core::process::{run, ProcessError, ProcessOutcome, ProcessRequest, StdinMode};
+use srcq_core::process::{
+    run, run_rg, ProcessError, ProcessOutcome, ProcessRequest, StdinMode, RG_SCAN_TIMEOUT,
+};
 
 use crate::{SymbolBodyMode, SymbolCommand, SymbolOperation};
 use cpp::{
@@ -111,10 +113,24 @@ fn run_budgeted(
     mut request: ProcessRequest,
     deadline: QueryDeadline,
     operation: &'static str,
+    rg_resources: bool,
 ) -> Result<ProcessOutcome, SymbolFailure> {
     request.timeout = Some(deadline.remaining()?);
-    match run(request) {
+    match if rg_resources {
+        run_rg(request)
+    } else {
+        run(request)
+    } {
         Ok(outcome) => Ok(outcome),
+        Err(ProcessError::Timeout { timeout })
+            if rg_resources && timeout == RG_SCAN_TIMEOUT && deadline.budget > RG_SCAN_TIMEOUT =>
+        {
+            Err(SymbolFailure {
+                code: 124,
+                message: "symbol rg scan reached its 60 s process limit. The result is incomplete. Narrow with --at, --only-root or --exclude".to_owned(),
+                time_limited: true,
+            })
+        }
         Err(ProcessError::Timeout { .. }) => Err(SymbolFailure::timeout(deadline)),
         Err(error) => Err(SymbolFailure::io(format!("{operation} failed: {error}"))),
     }
@@ -1829,7 +1845,7 @@ fn find_candidate_files(
         request.forward_stderr = false;
         request.max_stdout_bytes = Some(MAX_RG_STDOUT_BYTES);
         request.max_stderr_bytes = Some(MAX_ENGINE_STDERR_BYTES);
-        let outcome = run_budgeted(request, deadline, "ripgrep candidate scan")?;
+        let outcome = run_budgeted(request, deadline, "ripgrep candidate scan", true)?;
         let code = outcome.exit_code();
         if code == 1 {
             continue;
@@ -1941,7 +1957,7 @@ fn scan_outline_candidates(
         request.forward_stderr = false;
         request.max_stdout_bytes = Some(MAX_AST_STDOUT_BYTES);
         request.max_stderr_bytes = Some(MAX_ENGINE_STDERR_BYTES);
-        let outcome = run_budgeted(request, deadline, "ast-grep outline")?;
+        let outcome = run_budgeted(request, deadline, "ast-grep outline", false)?;
         let code = outcome.exit_code();
         if !matches!(code, 0 | 1) {
             return Err(engine_exit_failure(
@@ -1985,7 +2001,7 @@ fn run_ast_scan(
         request.forward_stderr = false;
         request.max_stdout_bytes = Some(MAX_AST_STDOUT_BYTES);
         request.max_stderr_bytes = Some(MAX_ENGINE_STDERR_BYTES);
-        let outcome = run_budgeted(request, deadline, "ast-grep candidate scan")?;
+        let outcome = run_budgeted(request, deadline, "ast-grep candidate scan", false)?;
         let code = outcome.exit_code();
         if code != 0 {
             return Err(engine_exit_failure(
@@ -2085,7 +2101,7 @@ fn run_cpp_header_inline_scan(
     request.forward_stderr = false;
     request.max_stdout_bytes = Some(MAX_AST_STDOUT_BYTES);
     request.max_stderr_bytes = Some(MAX_ENGINE_STDERR_BYTES);
-    let outcome = run_budgeted(request, deadline, operation)?;
+    let outcome = run_budgeted(request, deadline, operation, false)?;
     let code = outcome.exit_code();
     if code != 0 {
         return Err(engine_exit_failure(
@@ -2145,7 +2161,7 @@ fn scan_occurrences(
         request.forward_stderr = false;
         request.max_stdout_bytes = Some(MAX_AST_STDOUT_BYTES);
         request.max_stderr_bytes = Some(MAX_ENGINE_STDERR_BYTES);
-        let outcome = run_budgeted(request, deadline, "ast-grep occurrence scan")?;
+        let outcome = run_budgeted(request, deadline, "ast-grep occurrence scan", false)?;
         let code = outcome.exit_code();
         if code != 0 {
             return Err(engine_exit_failure(
@@ -2242,7 +2258,12 @@ fn scan_containing_functions(
         request.forward_stderr = false;
         request.max_stdout_bytes = Some(MAX_AST_STDOUT_BYTES);
         request.max_stderr_bytes = Some(MAX_ENGINE_STDERR_BYTES);
-        let outcome = run_budgeted(request, deadline, "ast-grep containing-function scan")?;
+        let outcome = run_budgeted(
+            request,
+            deadline,
+            "ast-grep containing-function scan",
+            false,
+        )?;
         let code = outcome.exit_code();
         if code != 0 {
             return Err(engine_exit_failure(
@@ -2451,7 +2472,7 @@ fn cache_call_scans(
         request.forward_stderr = false;
         request.max_stdout_bytes = Some(MAX_AST_STDOUT_BYTES);
         request.max_stderr_bytes = Some(MAX_ENGINE_STDERR_BYTES);
-        let outcome = run_budgeted(request, context.deadline, "ast-grep call scan")?;
+        let outcome = run_budgeted(request, context.deadline, "ast-grep call scan", false)?;
         let code = outcome.exit_code();
         if code != 0 {
             return Err(engine_exit_failure(

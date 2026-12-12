@@ -2,12 +2,14 @@ use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use srcq_core::process::{
-    run, CancellationKind, CancellationToken, ProcessError, ProcessRequest, StdinMode,
+    run, run_rg_passthrough, CancellationKind, CancellationToken, ProcessError, ProcessRequest,
+    StdinMode,
 };
 use tempfile::tempdir;
 
@@ -122,25 +124,79 @@ fn cancellation_terminates_the_descendant_tree() {
 
 #[test]
 fn timeout_terminates_the_descendant_tree() {
+    for passthrough in [false, true] {
+        let directory = tempdir().expect("temp directory");
+        let heartbeat = directory.path().join("timeout-heartbeat");
+        let heartbeat_argument = heartbeat.to_string_lossy().into_owned();
+        let mut process = request(directory.path(), &["tree", &heartbeat_argument]);
+        process.timeout = Some(Duration::from_millis(350));
+
+        let error = if passthrough {
+            run_rg_passthrough(
+                &process.program,
+                &process.cwd,
+                process.args,
+                process.timeout,
+            )
+            .expect_err("timed-out passthrough tree fixture must be reaped")
+        } else {
+            run(process).expect_err("timed-out captured tree fixture must be reaped")
+        };
+        assert!(matches!(error, ProcessError::Timeout { .. }));
+        assert_eq!(error.wrapper_exit_code(), 124);
+
+        let size_after_exit = fs::metadata(&heartbeat)
+            .expect("leaf created timeout heartbeat")
+            .len();
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            fs::metadata(&heartbeat)
+                .expect("timeout heartbeat remains inspectable")
+                .len(),
+            size_after_exit,
+            "descendant continued running after process timeout"
+        );
+    }
+}
+
+#[test]
+fn forced_owner_exit_terminates_the_descendant_tree() {
+    struct Owner(Child);
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     let directory = tempdir().expect("temp directory");
-    let heartbeat = directory.path().join("timeout-heartbeat");
-    let heartbeat_argument = heartbeat.to_string_lossy().into_owned();
-    let mut process = request(directory.path(), &["tree", &heartbeat_argument]);
-    process.poll_interval = Duration::from_millis(5);
-    process.timeout = Some(Duration::from_millis(180));
-
-    let error = run(process).expect_err("timed-out tree fixture must be reaped");
-    assert!(matches!(error, ProcessError::Timeout { .. }));
-
-    let size_after_exit = fs::metadata(&heartbeat)
-        .expect("leaf created timeout heartbeat")
-        .len();
-    thread::sleep(Duration::from_millis(250));
+    let heartbeat = directory.path().join("forced-owner-heartbeat");
+    let mut owner = Owner(
+        Command::new(fixture())
+            .current_dir(directory.path())
+            .arg("own-tree")
+            .arg(&heartbeat)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start runner owner"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while fs::metadata(&heartbeat).map_or(true, |metadata| metadata.len() == 0) {
+        assert!(Instant::now() < deadline, "descendant did not start");
+        assert!(owner.0.try_wait().expect("check owner").is_none());
+        thread::sleep(Duration::from_millis(10));
+    }
+    // TerminateProcess bypasses the runner and Rust Drop; only the OS Job remains.
+    owner.0.kill().expect("force owner exit");
+    owner.0.wait().expect("reap owner");
+    thread::sleep(Duration::from_millis(100));
+    let size_after_exit = fs::metadata(&heartbeat).expect("heartbeat exists").len();
+    thread::sleep(Duration::from_millis(200));
     assert_eq!(
-        fs::metadata(&heartbeat)
-            .expect("timeout heartbeat remains inspectable")
-            .len(),
+        fs::metadata(&heartbeat).expect("heartbeat remains").len(),
         size_after_exit,
-        "descendant continued running after process timeout"
+        "descendant continued after its runner owner was forcibly terminated"
     );
 }

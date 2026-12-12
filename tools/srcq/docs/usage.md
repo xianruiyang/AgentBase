@@ -11,6 +11,7 @@ srcq symbol <capabilities|definition|references|calls> ...
 srcq <schema|capabilities|doctor> ...
 srcq <rg|fd|scc> <native argv...>
 srcq read <path> [<start> <end>] [--Number | --NoNumber]
+srcq read --dir <dir> --glob <glob> [--start <start> --end <end>] [--Number | --NoNumber]
 srcq query <rg|fd|scc> <exec|defaults|doctor> ...
 ```
 
@@ -23,9 +24,13 @@ srcq read 'src/Client.cs' 58 108
 srcq read 'D:/project/src/Client.cs' 58 108
 srcq read 'src/Client.cs' 58 108 --NoNumber
 srcq read 'src/Client.cs'
+srcq read --dir 'src' --glob '*Client.cs' --start 58 --end 108
+srcq read --dir 'src' --glob 'Client.cs'
 ```
 
-`read` 只读一个文件，起止行从 1 开始、包含两端，以 LF 或 CRLF 分行。起止行一起省略时读取全文；止行超过文件末尾时读到末尾，起行已超过末尾或文件为空时成功返回空内容。相对路径基于调用进程的当前工作目录，绝对路径直接使用，不展开通配符。不启动查询引擎，不依赖缓存或索引。
+`read` 只读一个文件，起止行从 1 开始、包含两端，以 LF 或 CRLF 分行。起止行一起省略时读取全文；止行超过文件末尾时读到末尾，起行已超过末尾或文件为空时成功返回空内容。字面量路径以调用进程的当前工作目录为基准，也接受绝对路径。该模式直接打开文件。
+
+按目录筛选时使用 `--dir` 和 `--glob`。目录按字面路径解析，筛选沿用 rg 默认文件发现和忽略规则，查询参数由此模式构造，`RIPGREP_CONFIG_PATH` 不参与。文件发现沿用 rg 的预估、并发与运行时限。查询完整成功且唯一命中后，直接读取该文件。`--start` 和 `--end` 成对指定，均省略时读全文。无匹配退出 1，多匹配退出 125 并在 stderr 列出最多 5 个候选。原生失败保留退出码，查询输出不完整时报告转换失败。非唯一或查询失败时 stdout 为空。
 
 stdout 默认在所选原文每行前加上 `原始行号:`，空行也编号。末尾加 `--NoNumber` 返回纯原文；保留 `--Number` 显式开启编号。两个选项均不区分大小写，同时指定会报参数冲突。两种输出都不加标题或回执，不压缩、不分页；UTF-8（含 BOM）、带 BOM 的 UTF-16 和严格可解码的 GBK/CP936 沿用源码解码合同，输出为 UTF-8。空行和原有行尾保留，文件末尾换行不另算一个空行。缺少路径、只提供一个行号、零行号、逆序、不可读或不可解码时非零退出，stderr 给出原因，stdout 不返回部分内容。
 

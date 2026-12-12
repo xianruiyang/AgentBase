@@ -345,10 +345,18 @@ fn build_third_party_licenses(
         .and_then(|package| package["id"].as_str())
         .ok_or_else(|| "cargo metadata does not contain srcq-cli".to_owned())?;
     let reachable = release_reachable(root_id, &node_by_id);
+    let workspace_members: BTreeSet<&str> = metadata["workspace_members"]
+        .as_array()
+        .ok_or_else(|| "cargo metadata has no workspace_members".to_owned())?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
     let mut ordered: Vec<_> = reachable
         .iter()
         .filter_map(|id| package_by_id.get(id).map(|package| (id.clone(), *package)))
-        .filter(|(_, package)| package["source"].as_str().is_some())
+        .filter(|(id, package)| {
+            package["source"].as_str().is_some() || !workspace_members.contains(id.as_str())
+        })
         .collect();
     ordered.sort_by(|left, right| {
         package_order_key(left.1, &left.0).cmp(&package_order_key(right.1, &right.0))
@@ -387,9 +395,16 @@ fn build_third_party_licenses(
             }
             let file_name = entry.file_name().to_string_lossy().into_owned();
             let uppercase = file_name.to_ascii_uppercase();
-            if ["LICENSE", "LICENCE", "COPYING", "UNLICENSE", "NOTICE"]
-                .iter()
-                .any(|prefix| uppercase.starts_with(prefix))
+            if [
+                "LICENSE",
+                "LICENCE",
+                "COPYING",
+                "UNLICENSE",
+                "NOTICE",
+                "COPYRIGHT",
+            ]
+            .iter()
+            .any(|prefix| uppercase.starts_with(prefix))
             {
                 license_paths.push((file_name, entry.path()));
             }
@@ -447,12 +462,11 @@ fn third_party_licenses_preamble(target: &str, package_count: usize) -> String {
 }
 
 fn allowed_license_expression(expression: &str) -> bool {
+    let normalized = spdx_license_expression(expression);
     matches!(
-        expression,
+        normalized.as_str(),
         "MIT OR Apache-2.0"
             | "Apache-2.0 OR MIT"
-            | "MIT/Apache-2.0"
-            | "Apache-2.0/MIT"
             | "MIT"
             | "Unlicense OR MIT"
             | "BSD-2-Clause"
@@ -467,6 +481,14 @@ fn allowed_license_expression(expression: &str) -> bool {
             | "Zlib"
             | "CC0-1.0"
     )
+}
+
+fn spdx_license_expression(expression: &str) -> String {
+    expression
+        .replace('/', " OR ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn build_sbom(
@@ -535,7 +557,7 @@ fn build_sbom(
                 "downloadLocation": "NOASSERTION",
                 "filesAnalyzed": false,
                 "licenseConcluded": "NOASSERTION",
-                "licenseDeclared": package["license"].as_str().unwrap_or("NOASSERTION"),
+                "licenseDeclared": spdx_license_expression(package["license"].as_str().unwrap_or("NOASSERTION")),
                 "supplier": "NOASSERTION"
             })
         })
@@ -805,9 +827,9 @@ fn crc32(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        allowed_license_expression, crc32, deterministic_zip, native_engine_compatibility,
-        third_party_licenses_preamble, unix_to_rfc3339, ZipEntry, FIXED_AST_GREP,
-        REQUIRED_EXECUTABLES,
+        allowed_license_expression, build_third_party_licenses, crc32, deterministic_zip,
+        native_engine_compatibility, third_party_licenses_preamble, unix_to_rfc3339,
+        PackageRequest, ZipEntry, FIXED_AST_GREP, REQUIRED_EXECUTABLES,
     };
 
     #[test]
@@ -816,6 +838,12 @@ mod tests {
             "(MIT OR Apache-2.0) AND Unicode-3.0"
         ));
         assert!(allowed_license_expression("BSD-3-Clause"));
+        assert!(allowed_license_expression("Unlicense/MIT"));
+        assert_eq!(
+            super::spdx_license_expression("Unlicense/MIT"),
+            "Unlicense OR MIT"
+        );
+        assert!(!allowed_license_expression("GPL-3.0-only/MIT"));
         assert!(allowed_license_expression(
             "(Apache-2.0 OR MIT) AND BSD-3-Clause"
         ));
@@ -842,6 +870,51 @@ mod tests {
         let preamble = third_party_licenses_preamble("x86_64-pc-windows-msvc", 52);
         assert!(preamble.starts_with("SRCQ THIRD-PARTY LICENSES\n"));
         assert!(!preamble.contains("SGY THIRD-PARTY LICENSES"));
+    }
+
+    #[test]
+    fn vendored_dependencies_keep_license_and_copyright() {
+        let vendor =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/command-group");
+        let metadata = serde_json::json!({
+            "workspace_members": ["app"],
+            "packages": [
+                {"id": "app", "name": "srcq-cli", "version": "0.9.0", "source": null},
+                {"id": "local-vendor", "name": "command-group", "version": "5.0.1", "source": null,
+                    "license": "Apache-2.0 OR MIT", "manifest_path": vendor.join("Cargo.toml")}
+            ],
+            "resolve": {"nodes": [
+                {"id": "app", "deps": [{"pkg": "local-vendor", "dep_kinds": [{"kind": null, "target": null}]}]},
+                {"id": "local-vendor", "deps": []}
+            ]}
+        });
+        let request = PackageRequest {
+            metadata: Default::default(),
+            cargo_lock: Default::default(),
+            binary: Default::default(),
+            readme: Default::default(),
+            license: Default::default(),
+            license_mit: Default::default(),
+            license_apache: Default::default(),
+            notice: Default::default(),
+            out_dir: Default::default(),
+            version: "0.9.0".into(),
+            target: "x86_64-pc-windows-msvc".into(),
+            source_revision: "test-only".into(),
+            source_date_epoch: 0,
+            rustc: "test-only".into(),
+        };
+        let output = String::from_utf8(
+            build_third_party_licenses(&request, &metadata).expect("vendored licenses"),
+        )
+        .expect("UTF-8 licenses");
+        assert!(output.contains("PACKAGE: command-group 5.0.1"));
+        assert!(output.contains("LICENSE-MIT ->"));
+        assert!(output.contains("LICENSE-APACHE ->"));
+        let copyright =
+            std::fs::read_to_string(vendor.join("COPYRIGHT")).expect("upstream copyright");
+        assert!(output.contains(&copyright));
+        assert!(!output.contains("PACKAGE: srcq-cli"));
     }
 
     #[test]

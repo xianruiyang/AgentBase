@@ -25,8 +25,11 @@ fn csharp_scope_source() -> PathBuf {
 }
 
 fn run(arguments: &[&str]) -> Output {
+    let profile = tempfile::tempdir().expect("isolated symbol resource profile");
     Command::new(env!("CARGO_BIN_EXE_srcq"))
         .current_dir(workspace_root())
+        .env("USERPROFILE", profile.path())
+        .env("LOCALAPPDATA", profile.path().join("AppData/Local"))
         .args(arguments)
         .output()
         .expect("srcq symbol definition")

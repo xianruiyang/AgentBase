@@ -9,6 +9,7 @@ pub mod diagnostics;
 pub mod processor;
 pub mod query_gateway;
 pub mod read;
+mod rg_cost;
 mod source_text;
 pub mod symbol_query;
 
@@ -18,7 +19,7 @@ use std::path::PathBuf;
 
 use clap::builder::{OsStringValueParser, PossibleValuesParser};
 use clap::parser::ValueSource;
-use clap::{Arg, ArgAction, ArgMatches, Command};
+use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command};
 use srcq_core::invocation::{
     ExplicitOptions, NativeInvocation, OutputFormat, Profile, WrapperCommand,
 };
@@ -49,8 +50,25 @@ pub fn command() -> Command {
         .subcommand(symbol_subcommand())
         .subcommand(
             Command::new("read")
-                .about("Read a file or a 1-based inclusive line range; stop at EOF")
-                .arg(Arg::new("path").required(true).value_parser(clap::value_parser!(PathBuf)))
+                .about("Read one file by literal path or by directory and glob")
+                .group(ArgGroup::new("read-source").args(["path", "directory"]).required(true))
+                .arg(Arg::new("path").value_parser(clap::value_parser!(PathBuf)))
+                .arg(Arg::new("directory").long("dir").value_name("DIR")
+                    .requires("glob").allow_hyphen_values(true)
+                    .value_parser(clap::value_parser!(PathBuf))
+                    .help("Literal directory to search for exactly one file"))
+                .arg(Arg::new("glob").long("glob").value_name("GLOB")
+                    .requires("directory").allow_hyphen_values(true)
+                    .value_parser(OsStringValueParser::new())
+                    .help("Native ripgrep file filter"))
+                .arg(Arg::new("selection-start").long("start").value_name("START")
+                    .requires_all(["directory", "selection-end"])
+                    .value_parser(clap::value_parser!(usize))
+                    .help("First line for directory and glob mode (1-based)"))
+                .arg(Arg::new("selection-end").long("end").value_name("END")
+                    .requires_all(["directory", "selection-start"])
+                    .value_parser(clap::value_parser!(usize))
+                    .help("Last line for directory and glob mode (inclusive)"))
                 .arg(Arg::new("start").requires("end").value_parser(clap::value_parser!(usize))
                     .help("First line (1-based); omit both bounds to read the whole file"))
                 .arg(Arg::new("end").requires("start").value_parser(clap::value_parser!(usize))
@@ -96,7 +114,7 @@ pub fn command() -> Command {
                 ),
         )
         .after_help(
-            "Operational syntax: srcq <exec|defaults> [wrapper options] -- <ast-grep argv...>\nInspection syntax: srcq <schema|capabilities|doctor> ...\nCache syntax: srcq cache <get|query|info|remove|gc> ...\nProcess syntax: srcq process <validate|select|filter|count|group|containing|group-locations|sort|dedupe|merge|to-jsonl|from-jsonl> ...\nSource syntax: srcq <rg|fd|scc> <native argv...>\nFile read: srcq read <PATH> [<START> <END>] [--Number | --NoNumber] (1-based, inclusive; EOF ends output; omit bounds for whole file)\nSymbol syntax: srcq symbol definition [NAME|--at PATH:LINE:COLUMN] ...\nModel continuation: srcq more <HANDLE>\nExplicit query controls: srcq query <rg|fd|scc> <exec|defaults|doctor> [options] -- <native argv...>",
+            "Operational syntax: srcq <exec|defaults> [wrapper options] -- <ast-grep argv...>\nInspection syntax: srcq <schema|capabilities|doctor> ...\nCache syntax: srcq cache <get|query|info|remove|gc> ...\nProcess syntax: srcq process <validate|select|filter|count|group|containing|group-locations|sort|dedupe|merge|to-jsonl|from-jsonl> ...\nSource syntax: srcq <rg|fd|scc> <native argv...>\nFile read: srcq read <PATH> [<START> <END>] [--Number | --NoNumber]\nSelected file read: srcq read --dir <DIR> --glob <GLOB> [--start <START> --end <END>] [--Number | --NoNumber]\nSymbol syntax: srcq symbol definition [NAME|--at PATH:LINE:COLUMN] ...\nModel continuation: srcq more <HANDLE>\nExplicit query controls: srcq query <rg|fd|scc> <exec|defaults|doctor> [options] -- <native argv...>",
         )
 }
 
@@ -370,7 +388,7 @@ fn gateway_operation_subcommand(name: &'static str, backend: &'static str) -> Co
         .num_args(0..)
         .allow_hyphen_values(true)
         .trailing_var_arg(true);
-    Command::new(name)
+    let command = Command::new(name)
         .arg(gateway_engine_arg())
         .arg(gateway_cwd_arg())
         .arg(output_arg())
@@ -424,7 +442,17 @@ fn gateway_operation_subcommand(name: &'static str, backend: &'static str) -> Co
         )
         .arg(Arg::new("snapshot").long("snapshot").value_name("SHA256"))
         .arg(Arg::new("after").long("after").value_name("CURSOR"))
-        .arg(native)
+        .arg(native);
+    if backend == "rg" && name == "exec" {
+        command.arg(
+            Arg::new("force")
+                .long("force")
+                .action(ArgAction::SetTrue)
+                .help("Run rg even when its estimated time exceeds 60 seconds"),
+        )
+    } else {
+        command
+    }
 }
 
 fn gateway_engine_arg() -> Arg {
@@ -716,6 +744,7 @@ pub enum CliAction {
     Gateway(GatewayCommand),
     Symbol(SymbolCommand),
     Read(read::ReadCommand),
+    ReadGlob(read::GlobReadCommand),
     More(String),
 }
 
@@ -790,6 +819,7 @@ pub struct GatewayCommand {
     pub artifact_out: Option<PathBuf>,
     pub snapshot: Option<String>,
     pub after: Option<String>,
+    pub force: bool,
     pub native_argv: Vec<OsString>,
 }
 
@@ -1069,12 +1099,55 @@ pub fn parse_invocation_from(
     })
 }
 
+fn parse_read_action(values: &ArgMatches) -> CliAction {
+    let start = values
+        .get_one::<usize>("start")
+        .or_else(|| values.get_one::<usize>("selection-start"))
+        .copied()
+        .unwrap_or(1);
+    let end = values
+        .get_one::<usize>("end")
+        .or_else(|| values.get_one::<usize>("selection-end"))
+        .copied()
+        .unwrap_or(usize::MAX);
+    let number = !values.get_flag("no-number");
+    if let Some(directory) = values.get_one::<PathBuf>("directory") {
+        return CliAction::ReadGlob(read::GlobReadCommand {
+            directory: directory.clone(),
+            glob: values
+                .get_one::<OsString>("glob")
+                .expect("required glob")
+                .clone(),
+            start,
+            end,
+            number,
+        });
+    }
+    CliAction::Read(read::ReadCommand {
+        path: values
+            .get_one::<PathBuf>("path")
+            .expect("required read source")
+            .clone(),
+        start,
+        end,
+        number,
+    })
+}
+
 pub fn parse_cli_from(
     args: impl IntoIterator<Item = OsString>,
 ) -> Result<CliAction, CliParseError> {
     let mut raw: Vec<OsString> = args.into_iter().collect();
     if raw.get(1).is_some_and(|value| value == "read") {
-        for value in raw.iter_mut().skip(2).take_while(|value| *value != "--") {
+        let mut arguments = raw.iter_mut().skip(2);
+        while let Some(value) = arguments.next() {
+            if value == "--" {
+                break;
+            }
+            if value == "--dir" || value == "--glob" {
+                arguments.next();
+                continue;
+            }
             if value
                 .to_str()
                 .is_some_and(|value| value.eq_ignore_ascii_case("--number"))
@@ -1144,18 +1217,7 @@ pub fn parse_cli_from(
                 values,
             ))),
             Some(("symbol", values)) => parse_symbol_command(values).map(CliAction::Symbol),
-            Some(("read", values)) => Ok(CliAction::Read(read::ReadCommand {
-                path: values
-                    .get_one::<PathBuf>("path")
-                    .cloned()
-                    .expect("required path"),
-                start: values.get_one::<usize>("start").copied().unwrap_or(1),
-                end: values
-                    .get_one::<usize>("end")
-                    .copied()
-                    .unwrap_or(usize::MAX),
-                number: !values.get_flag("no-number"),
-            })),
+            Some(("read", values)) => Ok(parse_read_action(values)),
             Some(("more", values)) => values
                 .get_one::<String>("handle")
                 .cloned()
@@ -1333,6 +1395,7 @@ fn parse_direct_gateway_command(backend: GatewayBackend, values: &ArgMatches) ->
         artifact_out: None,
         snapshot: None,
         after: None,
+        force: false,
         native_argv: values
             .try_get_many::<OsString>("native")
             .ok()
@@ -1368,6 +1431,9 @@ fn parse_gateway_command(
     Ok(GatewayCommand {
         backend,
         operation,
+        force: backend == GatewayBackend::Rg
+            && operation == GatewayOperation::Exec
+            && values.get_flag("force"),
         engine: values
             .try_get_one::<PathBuf>("engine")
             .ok()
@@ -2007,10 +2073,40 @@ mod tests {
         assert!(command.adaptive_limit);
         assert!(command.adaptive_model_token_budget);
         assert_eq!(0, command.continuation_depth);
+        assert!(!command.force);
         assert_eq!(
             os_args(&["exec", "--view", "grouped", "--help", "", "--", "tail"]),
             command.native_argv
         );
+    }
+
+    #[test]
+    fn force_is_only_a_wrapper_option_for_explicit_rg_exec() {
+        let CliAction::Gateway(command) = parse_cli_from(os_args(&[
+            "srcq", "query", "rg", "exec", "--force", "--", "-e", "--force", ".",
+        ]))
+        .expect("explicit force") else {
+            panic!("expected gateway")
+        };
+        assert!(command.force);
+        assert_eq!(command.native_argv, os_args(&["-e", "--force", "."]));
+
+        let CliAction::Gateway(command) =
+            parse_cli_from(os_args(&["srcq", "rg", "-e", "--force", "."]))
+                .expect("native force pattern")
+        else {
+            panic!("expected gateway")
+        };
+        assert!(!command.force);
+        assert_eq!(command.native_argv, os_args(&["-e", "--force", "."]));
+        let CliAction::Gateway(command) = parse_cli_from(os_args(&[
+            "srcq", "query", "rg", "exec", "--", "-e", "--force", ".",
+        ]))
+        .expect("native force pattern after delimiter") else {
+            panic!("expected gateway")
+        };
+        assert!(!command.force);
+        assert_eq!(command.native_argv, os_args(&["-e", "--force", "."]));
     }
 
     #[test]

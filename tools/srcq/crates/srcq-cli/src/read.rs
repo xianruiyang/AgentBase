@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fmt::Write as FmtWrite;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -8,6 +9,33 @@ pub struct ReadCommand {
     pub start: usize,
     pub end: usize,
     pub number: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GlobReadCommand {
+    pub directory: PathBuf,
+    pub glob: OsString,
+    pub start: usize,
+    pub end: usize,
+    pub number: bool,
+}
+
+pub fn execute_glob(command: &GlobReadCommand) -> i32 {
+    if let Err((code, message)) = validate_range(command.start, command.end) {
+        eprintln!("srcq read: {message}");
+        return code;
+    }
+    let path = match crate::query_gateway::select_unique_rg_file(&command.directory, &command.glob)
+    {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
+    execute(&ReadCommand {
+        path,
+        start: command.start,
+        end: command.end,
+        number: command.number,
+    })
 }
 
 pub fn execute(command: &ReadCommand) -> i32 {
@@ -26,13 +54,18 @@ pub fn execute(command: &ReadCommand) -> i32 {
     }
 }
 
-fn read_range(command: &ReadCommand) -> Result<String, (i32, String)> {
-    if command.start == 0 || command.end < command.start {
+fn validate_range(start: usize, end: usize) -> Result<(), (i32, String)> {
+    if start == 0 || end < start {
         return Err((
             125,
             "expected 1 <= start <= end (inclusive line numbers)".into(),
         ));
     }
+    Ok(())
+}
+
+fn read_range(command: &ReadCommand) -> Result<String, (i32, String)> {
+    validate_range(command.start, command.end)?;
     let bytes = std::fs::read(&command.path).map_err(|error| {
         (
             126,

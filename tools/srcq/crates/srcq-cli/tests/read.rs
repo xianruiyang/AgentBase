@@ -185,3 +185,105 @@ fn selected_content_is_not_silently_truncated_or_paginated() {
     assert_eq!(result.stdout, format!("2:{line}\n").as_bytes());
     assert!(result.stderr.is_empty());
 }
+
+#[cfg(feature = "test-helper")]
+#[test]
+fn glob_read_selects_only_the_file_inside_the_requested_directory() {
+    let dir = tempfile::tempdir().expect("cwd");
+    let name = "中文 [literal] match.txt";
+    let scoped = dir.path().join("in scope/nested");
+    std::fs::create_dir_all(&scoped).expect("scope");
+    std::fs::write(scoped.join(name), "first\r\n中文\r\nlast").expect("selected file");
+    std::fs::write(dir.path().join(name), "outside scope").expect("outside file");
+    let result = read(
+        dir.path(),
+        &[
+            "--dir",
+            "in scope",
+            "--glob",
+            "*match.txt",
+            "--start",
+            "2",
+            "--end",
+            "2",
+        ],
+    );
+    assert!(result.status.success(), "{:?}", result.stderr);
+    assert_eq!(result.stdout, "2:中文\r\n".as_bytes());
+    assert!(result.stderr.is_empty());
+
+    let scope = dir.path().join("in scope");
+    let result = read(
+        dir.path(),
+        &[
+            "--dir",
+            scope.to_str().expect("absolute directory"),
+            "--glob",
+            "*match.txt",
+            "--nOnUmBeR",
+        ],
+    );
+    assert!(result.status.success(), "{:?}", result.stderr);
+    assert_eq!(result.stdout, "first\r\n中文\r\nlast".as_bytes());
+    assert!(result.stderr.is_empty());
+}
+
+#[cfg(feature = "test-helper")]
+#[test]
+fn glob_read_distinguishes_no_match_ambiguity_and_native_query_failure() {
+    let dir = tempfile::tempdir().expect("cwd");
+    std::fs::write(dir.path().join("a.txt"), "first candidate").expect("fixture");
+    std::fs::write(dir.path().join("b.txt"), "second candidate").expect("fixture");
+    for (glob, code, diagnostic) in [
+        ("missing.txt", 1, "no files match"),
+        ("*.txt", 125, "multiple files match"),
+        ("[", 2, "error parsing glob"),
+    ] {
+        let result = read(dir.path(), &["--dir", ".", "--glob", glob]);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(code), "{glob}: {stderr}");
+        assert!(result.stdout.is_empty());
+        assert!(stderr.contains(diagnostic), "{glob}: {stderr}");
+        if glob == "*.txt" {
+            assert!(
+                stderr.contains("a.txt") && stderr.contains("b.txt"),
+                "{stderr}"
+            );
+        }
+    }
+
+    let wrong_scope = read(dir.path(), &["--dir", "a.txt", "--glob", "missing.txt"]);
+    assert_eq!(wrong_scope.status.code(), Some(125));
+    assert!(wrong_scope.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&wrong_scope.stderr).contains("--dir must be a directory"));
+
+    let incomplete_range = read(
+        dir.path(),
+        &["--dir", ".", "--glob", "a.txt", "--start", "2"],
+    );
+    assert!(!incomplete_range.status.success());
+    assert!(incomplete_range.stdout.is_empty());
+}
+
+#[cfg(feature = "test-helper")]
+#[test]
+fn glob_read_refuses_partial_file_queries_with_a_readable_candidate() {
+    let dir = tempfile::tempdir().expect("cwd");
+    std::fs::write(dir.path().join("candidate.txt"), "must remain unread").expect("fixture");
+    for (protocol, code, diagnostic) in [
+        ("files-error", 2, "fixture filesystem error"),
+        ("files-incomplete", 124, "incomplete native path records"),
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_srcq"))
+            .current_dir(dir.path())
+            .env("SRCQ_RG_PATH", env!("CARGO_BIN_EXE_srcq-native-fixture"))
+            .env("SRCQ_FIXTURE_RG_PROTOCOL", protocol)
+            .args(["read", "--dir", ".", "--glob", "candidate.txt"])
+            .output()
+            .expect("srcq read");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(code), "{protocol}: {stderr}");
+        assert!(result.stdout.is_empty());
+        assert!(stderr.contains(diagnostic), "{protocol}: {stderr}");
+    }
+}

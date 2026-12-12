@@ -11,7 +11,7 @@ srcq query <rg|fd|scc> doctor [--engine PATH] [--cwd PATH]
 
 普通入口把 backend 后全部 token 原样视为原生 argv；因此 `srcq rg --help`、`srcq fd exec` 或与 wrapper 同名的 pattern 都不会被 srcq 抢占。默认先执行并取得完整事实，再由内部 planner 选择输出；模型不需要预判结果格式或数量。
 
-显式控制面中 `exec/defaults` 的 wrapper 选项是 `--engine PATH`、`--cwd PATH`、`--output model|machine`、`--view VIEW`、`--limit N`、`--max-text-chars N`、`--model-token-budget N`、`--receipt auto|full`、`--artifact-out PATH`、`--snapshot SHA256` 和 `--after CURSOR`。rg view 为 `auto|grouped|records|locations|files|summary|lossless|raw`；fd view 为 `auto|tree|flat|summary|lossless|raw`；scc view 为 `auto|summary|languages|files|hotspots|lossless|raw`。`--max-items` 与 `--max-line-length` 是迁移别名。控制面 help 使用 `srcq query <backend> exec --help`；原生 help 直接使用 `srcq <backend> --help`。
+显式控制面中 `exec/defaults` 的 wrapper 选项是 `--engine PATH`、`--cwd PATH`、`--output model|machine`、`--view VIEW`、`--limit N`、`--max-text-chars N`、`--model-token-budget N`、`--receipt auto|full`、`--artifact-out PATH`、`--snapshot SHA256` 和 `--after CURSOR`；`rg exec` 另支持覆盖耗时拒绝的 `--force`。rg view 为 `auto|grouped|records|locations|files|summary|lossless|raw`；fd view 为 `auto|tree|flat|summary|lossless|raw`；scc view 为 `auto|summary|languages|files|hotspots|lossless|raw`。`--max-items` 与 `--max-line-length` 是迁移别名。控制面 help 使用 `srcq query <backend> exec --help`；原生 help 直接使用 `srcq <backend> --help`。
 
 `--` 后的值、顺序、重复项和空参数原样交给对应原生引擎；srcq 不用 shell 重建命令。为取得机器表示而增加的参数插在原生参数终止符之前，不能把负号开头的 pattern 或 path 重新解释成选项。`defaults` 只返回用户 argv、注入项、最终 argv、模式和处理类别，不查找或启动引擎。`exec` 按实际输出能力处理可启动后端，`doctor` 只读回当前身份；版本字符串只界定测试证据，不形成运行许可。
 
@@ -30,6 +30,29 @@ srcq query <rg|fd|scc> doctor [--engine PATH] [--cwd PATH]
 - rg NUL/null-data/generate 与 fd print0 要求 `--artifact-out`，避免二进制进入模型或 YAML。
 - fd exec/exec-batch 使用继承 stdin/stdout/stderr 的原生透传；包装器不创建副作用授权。
 
+## rg 耗时预估与扫描时限
+
+新搜索先复用五分钟内同一查询的完整实测。身份绑定引擎、工作目录、有效原生参数与配置、CPU 容量和根入口元数据。冷查询在独立预估名额从搜索根计数，正式扫描占满时仍可先行。
+
+- 显式文件读元数据。目录按原生范围解释 ignore、隐藏项、glob、类型、深度和文件大小。默认跳过点号开头的子目录和文件，显式路径与 `--hidden` 按原生规则处理。读取 ignore 文件用于判定过滤条件。单线程初始预算为 50 ms、4,096 条目、64 目录，已进入目录且触顶可原地扩展一次，累计最多 350 ms、16,384 条目、96 目录。过滤掉的条目仍消耗枚举预算，深度上限 32 层。
+- 冷查询用 250 ms 启动基数加实际候选文件数估时。内容搜索每文件计 4 ms，`rg --files` 每文件计 1 ms。系数取本机小范围实测的宽松近似。完整遍历使用精确计数，未完成只保留已访问文件的下界。数到下界足以超过 60 秒就停止计数。`--max-count` 等内容早停参数照常执行范围计数，整个估时阶段仅枚举元数据与读取必要过滤规则。
+- 预估严格大于 10 秒会先提示。`~` 表示按文件数估算。严格大于 60 秒或预估自开始计时达到 60 秒时，返回 `123`，正式搜索未启动。预估超时提示 `@cost ? timeout`。这个计时包含等待预估名额。
+- 探查结束仍缺可用估值时允许有界执行。目录探查触限提示 `@cost scan<=60s`，其他未知提示 `@cost unknown (continuing)`。help/version、纯 stdin 过滤和已有 snapshot/continuation 免预检。
+- 每次实际 rg 搜索在取得正式名额后，从启动进程起最多运行 60 秒。到限终止并回收 Windows Job 中的进程，返回 `124` 和 `@cost scan timeout`。输出已捕获时放弃未完成结果、快照、artifact 和耗时记录。原生透传已流出的内容以退出码为准。格式降级重跑只使用当次剩余扫描时长。内部 symbol 的 rg 进程也受 60 秒单进程上限及 symbol 整体预算约束。
+- 确需扫描原范围时，用 `srcq query rg exec --force -- <rg argv...>`。`--force` 位于 wrapper 的 `--` 前，解除本次预估拒绝和正式扫描时限。线程、并发和捕获预算继续适用。提示写 stderr，正常查询的有匹配与无匹配继续分别返回 `0` 和 `1`。
+
+完整执行且原生退出 0/1 后学习实际耗时，记录涵盖排队、扫描、捕获与投影。预检、取消、捕获失败、重放和续页不进入学习。`rg_cost` 是 `%LOCALAPPDATA%/srcq/rg-cost-v1/` 的机器缓存 owner。`history.json` 保留 `srcq.rg-cost/v1` 格式、64 条及 128 KiB 上限。`last-probe.json`（`srcq.rg-scope-probe/v3`）保存最近一次探查的精确性、已观察规模、计数系数、预测与预估计时，并发时以最后写入者为准。模型使用 stderr 的短提示。缓存可以重建，普通查询不依赖缓存成功写入。
+
+## rg 资源预算
+
+`srcq_core::process::RgResources` 是 rg 资源预算的唯一 owner。普通 `srcq rg`、`srcq query rg exec` 的结构化、文本、raw、artifact、原生透传和已有投影回退路径，以及 `srcq symbol` 内部 rg 候选文件扫描均接入该 owner；其他程序直接启动的原生 rg 不受此预算管理。分页继续读取同一快照，不重新取得扫描名额。
+
+总 worker 预算为 `max(2, floor(可用逻辑 CPU / 2))`。预估校准和正式 rg 的线程上限相同，为 `min(2, floor(worker 预算 / 2))`。预留一份线程上限给预估，其余容纳至多两个正式扫描。4 核为 1 线程 × 1 正式扫描，6 核为 1 × 2，8 核为 2 × 1，12 核和 16 核为 2 × 2。1 至 3 核的预估与正式扫描各可占一个 worker。原生 `-j N`、`-jN`、短选项组合和 `--threads=N` 的有效较小值保留，0（自动）或过大值被最后注入的线程参数约束。解析跳过 `-e`、`-f` 等选项的值，并尊重实际原生 `--`，不把 pattern/path 当作线程设置；原生无效参数仍由 rg 报错。预算也考虑 `RIPGREP_CONFIG_PATH` 中的参数，`--no-config` 保持原生含义；配置自身含实际 `--` 时，将同一配置展开一次并禁用二次加载，把线程覆盖放在该终止符之前，避免将覆盖项变成额外文件名。`defaults` 的现有 injected/effective argv 字段包含当次环境下的资源参数预览，不等待扫描名额或启动引擎。
+
+同一 Windows 用户的所有 cwd 共用上述文件系统扫描名额。名额由 `%USERPROFILE%/AppData/Local/srcq/rg-budget-v1/` 内的 OS 排他锁表示。`estimate.lock` 在探查与校准期间持有，`slot-*.lock` 在正式扫描期间持有。等候预估名额受预估截止时间约束。正式扫描排队可取消，symbol 的原有时间预算包含排队。进程退出或被强制终止时 OS 回收锁，runner 的 Job Object 同时负责原生子进程组收尾。锁文件仅是可重建的空机器状态，不是配置、缓存或查询证据；不由模型读取或编辑，没有派生事实，不需删除来恢复名额。所有 srcq 扫描停止后可删除该目录，下一次执行自动重建；运行期间不得删除或替换锁文件。
+
+只在原生参数证明没有文件系统搜索路径，且 Windows stdin 是 pipe/disk 输入时，普通内容过滤固定为 1 线程并免占扫描名额；stdin 句柄直接继承，不预读、不落盘、不替换。显式 `-` 输入也适用；`--files`、混合文件系统路径、`-f -`（从 stdin 读取 pattern 后仍扫描文件）和无法确认的配置不享有该豁免。这样两个 `srcq rg --files ... | srcq rg PATTERN` 的消费者不会占满生产者所需名额。help、version、type-list、pcre2-version 和 generate 等轻量路径免排队。预算不限制已明确请求的额外预处理程序，也不以重复查询判定、缓存复用或结果上限改变匹配集合；多线程原生输出顺序仍沿用 rg 的保证。
+
 ## 完整性与快照
 
 结构化执行对 stdout 设置 256 MiB、stderr 设置 16 MiB 的硬捕获上限；超过上限会终止整个原生进程组并返回 wrapper 错误。成功捕获先保留在当前进程内；只有需要续页、machine full 或显式 full receipt 时才计算快照身份并持久化，最多保存 32 份。model 正常完整结果只写证据；query 分页追加 `@more shown=<N> omitted=<N>` 与 `@next srcq more q<number>`。短句柄记录最多保存 128 份；新编号从不补零的 `q1` 至 `q999999` 环形分配，只复用已经不在现存 registry 中的编号。模型只传递当前输出的临时句柄；句柄记录淘汰后不再承诺旧命令可用，也不为其保存永久 tombstone 或无限计数。正文或不可续读的结果/行省略追加 `@cut text|results|lines=<N>`。machine auto 保留 `sgy.query.result/v2`，full 保留 `sgy.query.result/v1`。rg 无匹配继续返回原生 exit 1 和空 stdout，原生错误不能伪装成完整空结果。raw、artifact 与 passthrough 保持原生或清单合同。
@@ -43,6 +66,8 @@ srcq more q17
 同一 query owner 的不可变句柄记录保存完整 cursor、backend、已解析 engine/cwd、分页参数、自适应深度和原生 argv；每个后继页分配新句柄，因此并发读取不会共享可变的“最后一页”状态。句柄目录和 snapshot 目录共用进程间 spool lock，分配原子且不会覆盖现存记录；写入后以最新编号为原点按环形年龄淘汰最旧记录，保证回卷后的新 `q1` 不会因数值较小而被误删。0.4.2 可能生成的七位以上记录在仍存在时保持可读，新记录写入后优先自然淘汰。记录损坏、过期或引用的 snapshot 已淘汰时以 wrapper code 125 明确拒绝，并要求重跑原查询，不重扫或猜测恢复。`auto` 的首个实际 view 仍写入 cursor，后续页固定复用，避免页形状变化导致表示切换。snapshot 身份绑定 backend、引擎路径与版本、cwd、原生 argv、退出、stdout、stderr 和 backend 所需的稳定补充状态；fd 另绑定类型快照，目录、文件、reparse point、大小与哈希均读回校验。machine 消费者仍可显式使用长 cursor；其未知、损坏、跨查询或跨 view 续点继续局部拒绝。
 
 ## 失败与安全
+
+Windows 的原生 `rg` 因路径末段含通配符而返回 `os error 123` 时，有界诊断会补充 `--glob '<文件模式>' -- '<目录>'` 参数。提示使用原生报错确认的路径，保留原退出码。`--view raw` 和产物通道保留原生 stderr。
 
 原生 stderr 不混入结构化 stdout。原生退出码原样返回；wrapper 输入/转换、进程/资源和原子产物错误使用独立错误路径。显式产物在启动引擎前固定目标指纹，完成后原子提交，防止并发覆盖。非 UTF-8 路径或正文不会伪装为空结果，而会要求显式原生产物路径。
 

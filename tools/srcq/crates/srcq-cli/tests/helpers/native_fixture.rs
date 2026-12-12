@@ -22,7 +22,7 @@ fn main() -> io::Result<()> {
                 .create(true)
                 .append(true)
                 .open(path)?;
-            writeln!(file, "run")?;
+            writeln!(file, "{}", json!(&args))?;
         }
     }
     if let Some(path) = args
@@ -118,6 +118,15 @@ fn main() -> io::Result<()> {
     }
 
     if let Ok(protocol) = env::var("SRCQ_FIXTURE_RG_PROTOCOL") {
+        if protocol == "files-error" {
+            io::stdout().write_all(b"candidate.txt\0")?;
+            io::stderr().write_all(b"rg: fixture filesystem error\n")?;
+            process::exit(2);
+        }
+        if protocol == "files-incomplete" {
+            io::stdout().write_all(b"candidate.txt")?;
+            return Ok(());
+        }
         if protocol == "valid" {
             let mut stdout = io::stdout().lock();
             writeln!(

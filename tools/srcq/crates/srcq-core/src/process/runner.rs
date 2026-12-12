@@ -13,10 +13,11 @@ use command_group::{CommandGroup, GroupChild};
 use tempfile::{NamedTempFile, TempDir};
 use thiserror::Error;
 
-use super::{CancellationKind, CancellationToken};
+use super::{CancellationKind, CancellationToken, RgResources};
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DEFAULT_GRACE_PERIOD: Duration = Duration::from_secs(2);
+pub const RG_SCAN_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 pub enum StdinMode {
@@ -149,6 +150,8 @@ impl ProcessOutcome {
 
 #[derive(Debug, Error)]
 pub enum ProcessError {
+    #[error("native process cancelled while waiting for resources")]
+    Cancelled { reason: CancellationKind },
     #[error("cannot create private process staging: {0}")]
     Staging(#[source] io::Error),
     #[error("cannot spawn native engine {program}: {source}")]
@@ -175,10 +178,66 @@ impl ProcessError {
     #[must_use]
     pub const fn wrapper_exit_code(&self) -> i32 {
         match self {
+            Self::Cancelled { reason } => reason.exit_code(),
             Self::Timeout { .. } => 124,
             _ => 126,
         }
     }
+}
+
+/// Run ripgrep under the shared resource owner, including queueing in any caller timeout.
+pub fn run_rg(mut request: ProcessRequest) -> Result<ProcessOutcome, ProcessError> {
+    let started = Instant::now();
+    let _resources = RgResources::acquire(
+        &mut request.args,
+        &request.stdin,
+        &request.cancellation,
+        request.timeout,
+    )?;
+    request.timeout = Some(match request.timeout {
+        Some(timeout) => timeout
+            .checked_sub(started.elapsed())
+            .ok_or(ProcessError::Timeout { timeout })?
+            .min(RG_SCAN_TIMEOUT),
+        None => RG_SCAN_TIMEOUT,
+    });
+    run(request)
+}
+
+/// Inherit the native terminal streams while supervising the Windows Job.
+/// The caller supplies the scan budget after queueing, or `None` for a forced run.
+pub fn run_rg_passthrough(
+    program: &Path,
+    cwd: &Path,
+    mut args: Vec<OsString>,
+    timeout: Option<Duration>,
+) -> Result<ExitStatus, ProcessError> {
+    let cancellation = CancellationToken::new();
+    let _resources = RgResources::acquire(&mut args, &StdinMode::Inherit, &cancellation, None)?;
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    let deadline = timeout.map(|duration| (Instant::now() + duration, duration));
+    let mut child =
+        ChildGuard::new(
+            spawn_group(&mut command).map_err(|source| ProcessError::Spawn {
+                program: program.to_path_buf(),
+                source,
+            })?,
+        );
+    let (status, _) = supervise(
+        child.get_mut(),
+        &cancellation,
+        DEFAULT_POLL_INTERVAL,
+        DEFAULT_GRACE_PERIOD,
+        deadline,
+        None,
+    )?;
+    Ok(status)
 }
 
 pub fn run(request: ProcessRequest) -> Result<ProcessOutcome, ProcessError> {
@@ -207,6 +266,9 @@ pub fn run(request: ProcessRequest) -> Result<ProcessOutcome, ProcessError> {
         }
     }
 
+    let deadline = request
+        .timeout
+        .map(|duration| (Instant::now() + duration, duration));
     let mut child =
         ChildGuard::new(
             spawn_group(&mut command).map_err(|source| ProcessError::Spawn {
@@ -264,8 +326,8 @@ pub fn run(request: ProcessRequest) -> Result<ProcessOutcome, ProcessError> {
         &request.cancellation,
         request.poll_interval,
         request.grace_period,
-        request.timeout,
-        &pump_errors_rx,
+        deadline,
+        Some(&pump_errors_rx),
     );
 
     // Closing/terminating the group after its leader exits prevents an inherited pipe in a
@@ -436,12 +498,11 @@ fn supervise(
     cancellation: &CancellationToken,
     poll_interval: Duration,
     grace_period: Duration,
-    timeout: Option<Duration>,
-    pump_errors: &mpsc::Receiver<PumpError>,
+    deadline: Option<(Instant, Duration)>,
+    pump_errors: Option<&mpsc::Receiver<PumpError>>,
 ) -> Result<(ExitStatus, Option<CancellationReport>), ProcessError> {
-    let deadline = timeout.map(|duration| (Instant::now() + duration, duration));
     loop {
-        if let Ok((stream, source)) = pump_errors.try_recv() {
+        if let Some((stream, source)) = pump_errors.and_then(|errors| errors.try_recv().ok()) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(ProcessError::Io {
@@ -482,7 +543,10 @@ fn supervise(
                 return Err(ProcessError::Timeout { timeout });
             }
         }
-        thread::sleep(poll_interval);
+        let delay = deadline.map_or(poll_interval, |(deadline, _)| {
+            poll_interval.min(deadline.saturating_duration_since(Instant::now()))
+        });
+        thread::sleep(delay);
     }
 }
 
