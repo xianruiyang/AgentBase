@@ -1,4 +1,4 @@
 interface:
   display_name: "Subagent Orchestration"
-  short_description: "组织取证、实验、可重复执行与长时观察，复用规则并集中交付"
-  default_prompt: "使用 $subagent-orchestration 分派工作：evidence 定位关键原文，operator 按可复用规则重复执行或超长时间观察，两类 experiment 独立探索；按约定等待并验收结果。"
+  short_description: "组织文字与图像取证、独立实验、重复执行与长时观察，按需分工并集中交付"
+  default_prompt: "使用 $subagent-orchestration 分派工作：evidence 定位文字与结构化证据，view-evidence 分析图像并附图片供必要时复核，operator 按规则重复执行或超长观察，两类 experiment 独立探索；按需继续分工，等待并接纳结果。"

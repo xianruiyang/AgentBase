@@ -1,6 +1,7 @@
 # Codex workspace state
 .codex/
 codexRuntimeLogFile/
+/recycleBin/
 
 # Python
 **/__pycache__/

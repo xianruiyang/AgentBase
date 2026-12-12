@@ -11,6 +11,7 @@ description: 用于 srcq 必要结果的分页恢复、缺陷诊断、特殊输�
 
 - 分页使必要结果尚未展示：query 的 `@more` 后直接执行 `@next` 给出的 `srcq more q<number>`，不读引用、不改写临时句柄、不重组 cursor、控制面或原生 argv，也不持久记录句柄。正文截断影响判断时按已返回定位有界直读。缺少 `@next`、续页异常或需要特殊原生、machine/native/artifact 时，rg/fd 读 [rg-fd.md](references/rg-fd.md)，scc 读 [scc.md](references/scc.md)。
 - 需判断 srcq 能力、错误或投影降级是否为产品缺陷，或失败会改变查询方案：读 [diagnostics.md](references/diagnostics.md)，先核对版本、对应帮助和原命令，再区分输入、范围、正常协议、降级与产品机制。
+- 按目录与 glob 唯一匹配后直读，或复用同一筛选范围列文件和查正文，见[文件筛选与读取](references/rg-fd.md#文件筛选与读取)。
 - 实际需要 scc 的 files、hotspots、lossless、raw、machine、native、artifact、输出副作用边界或结构化续页：读取 [scc.md](references/scc.md)。
 - rg/fd 配合定向阅读仍难以解决当前问题，且剩余缺口会影响结论时，读 [查询方法](references/query-methods.md)。先根据缺口判断是否需要升级，不为证明文本方法不足而重复查询；路径错误、正常分页或已定位但尚未读完的正文，先沿原查询路径解决。
 

@@ -11,7 +11,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from codex_event_logger import is_sensitive_key, redact_string
+from codex_event_logger import is_sensitive_key, load_json_file, redact_string, runtime_output_root
 
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -766,7 +766,8 @@ def fit_model_output(output: dict[str, Any], budget: int) -> str:
 
 def resolve_session_dir(project_root: Path, thread_id: str) -> Path:
     root = project_root.resolve()
-    log_root = (root / "codexRuntimeLogFile").resolve()
+    settings = load_json_file(root / ".codex" / "event-logger-settings.json", {})
+    log_root = runtime_output_root(root, settings if isinstance(settings, dict) else {})
     session_dir = (log_root / safe_segment(thread_id, "unknown_session")).resolve()
     try:
         session_dir.relative_to(log_root)

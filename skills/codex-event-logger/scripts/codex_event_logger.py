@@ -154,6 +154,14 @@ def merge_config(base: dict[str, Any], override: dict[str, Any]) -> dict[str, An
 
 
 def runtime_output_root(project_root: Path, config: dict[str, Any]) -> Path:
+    # An isolated runtime may own its logs. Never let project settings
+    # redirect retention into another directory under that home.
+    if os.environ.get("CODEX_EVENT_LOGGER_SCOPE") == "codex-home" and os.environ.get("CODEX_HOME"):
+        home = codex_home().resolve()
+        root = home / "codexRuntimeLogFile"
+        if root.resolve() != root or root.is_symlink() or getattr(root, "is_junction", lambda: False)():
+            raise ValueError("event logger output directory must not be linked")
+        return root
     output_dir = str(config.get("output_dir_name") or "codexRuntimeLogFile")
     root = (project_root / output_dir).resolve()
     project = project_root.resolve()

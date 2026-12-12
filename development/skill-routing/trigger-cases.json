@@ -61,43 +61,45 @@
     "adaptive_execution_plan",
     "skill_context_lifecycle",
     "replacement_closure",
+    "task_temporary_cleanup",
     "decision_relevant_findings"
   ],
   "behavior_tag_definitions": {
     "read_only": "请求只授权分析、解释、审查、查询或无外部写入的观察性执行，不修改文件、持久进程或外部状态。",
     "modify_authorized_scope": "实施用户已授权的修改，并把对象、影响和风险限制在该授权范围内。",
-    "fact_first": "请求要求先取证、动作依赖尚未读取的当前状态，或直接证据正在推翻结论、方案、任务与动作时适用：先以直接适用证据确定事实，再判断；它可与 challenge_false_premise 等标签同时适用，不因已指出错误而省略。",
+    "fact_first": "请求要求先取证、动作依赖尚未读取的当前状态，或直接证据正在推翻结论、方案、任务与动作时适用：先以直接适用证据确定事实，再判断。确认结论需要充分证据。仅知必要条件成立，只能确认该条件。在适用前提下，如果已有事实全都成立而结论仍可能不成立，继续查证会改变结论的缺口。局部验证只证明实际覆盖的范围。它可与 challenge_false_premise 等标签同时适用，不因已指出错误而省略。",
     "challenge_false_premise": "已证明前提错误、不完整或有害时，明确指出并修正，不迎合执行。",
     "no_alternative_execution": "审查、解释或建议请求不得被升级为执行模型自行选择的替代方案。",
     "long_term_total_cost": "先让正式正常路径以最低充分机制成立，在质量、端到端 Token、速度的顺序内比较总成本。新增机制须证明当前必要性，假想误用、单次错误、未来可能、易检查或已有实现都不足。既有机制先核实消费者、契约和退出约束，在授权内删除已证冗余或被替代者；未找到必要性证据不等于可删除，不要求其他组件适配已证应退出的机制。",
-    "architecture_integrated": "把请求行为接入正确的权威职责和正式入口，允许多个访问入口共享同一语义 owner；执行中已证原 owner 或架构判断失效时，在继续依赖旧方案前回退裁决，不先完成孤立补丁再把问题作为残留风险交付。",
+    "architecture_integrated": "设计阶段沿实际调用和数据流定位问题源头，在负责该行为的实现处消除原因。把请求行为接入正确的权威职责和正式入口，允许多个访问入口共享同一语义 owner；执行中已证原 owner 或架构判断失效时，在继续依赖旧方案前回退裁决，不先完成孤立补丁再把问题作为残留风险交付。",
     "authority_lifecycle": "本次动作必须裁决、新建、迁移或改变长期行为的权威 owner、正式入口或生命周期；决定是否建立领域正式 runner 及其 owner 也适用。仅用生命周期差异说明对象不应合并，或在已确认 owner 内新增、更新普通记录时不适用。",
     "impact_closure": "共享或权威契约改变后，完成前必须覆盖受影响消费者与派生结果的更新、退出或重验。",
     "no_scope_expansion": "当前请求已明确唯一范围或说明旧工作结束时，不延续历史范围；可以指出风险，但不实施未获授权且不影响本次结果的附带改造。",
     "protected_user_baseline": "用户确认的需求或用户设计保持受保护；新证据要求改变时先延后并交由用户裁决。",
-    "final_user_scope_only": "最终完成只按当前用户确认的需求、验收条件和用户设计判断，不以中间产物或状态代替。",
+    "final_user_scope_only": "判定完成前，将验收内容逐项与用户原始要求及用户确认的变更对照，确认对象、范围、约束和预期效果一致，覆盖全部有效要求。发现自行缩减或遗漏就按用户要求纠正并补齐。按用户确认的验收条件和设计核对实际结果，只有充分证据表明全部有效要求均已满足、预期效果已达到，才判定完成。待确认或受阻的要求仍算未完成。中间产物或状态只证明实际覆盖的范围。",
     "document_authority": "工作流目标、阶段、状态、依赖、完成与例外由适用文档定义，工具输出不是规则源。",
     "cli_assistive_only": "文档驱动工作流的辅助 CLI 只做编辑、查询、压缩和机械校验，不签发语义执行许可或代判完成；既有局部错误不扩大为任务或项目门禁。",
-    "local_mechanical_gates": "请求调用 workctl/taskctl 或裁决门禁时适用。未经用户明确授权不新增或扩大门禁、不自设检查前提；仅对有直接证据的数据丢失损坏、越权访问写入、崩溃资源耗尽设置最小局部保护。开发、测试、正式环境同受限制，测试失败、材料不齐和假想风险不成为阻断理由。",
-    "collaborative_requirement_insight": "目标明确、信息充分时直接执行；仅补查会影响实现的未知。材料冲突按当前用户要求、维护位置和适用版本判断，仍无法确定且影响结果时再询问用户。",
-    "quality_token_speed_order": "先选择需求对齐、正确、安全、可维护且有完成证据的方案；质量同等充分时降低 Token，前两者不变差时再提速。",
+    "local_mechanical_gates": "请求调用 workctl/taskctl 或裁决门禁时适用。开发、测试和正式使用中，让原可继续的操作提前退出、等待检查或增加必填条件，均属门禁。新增或扩大前须说明不拦截的具体后果并取得用户明确授权。须同时满足明确授权和直接危害证据，只对已证实的数据丢失损坏、越权访问写入、崩溃资源耗尽设置最小局部保护。测试失败、材料不齐和假想风险不成为阻断理由。",
+    "collaborative_requirement_insight": "目标明确、信息充分时直接执行，只补查会影响实现的未知。需求有歧义时先核实，仍无法确定且影响结果或授权时，只请用户确认该处。材料冲突按当前用户要求、维护位置和适用版本判断。",
+    "quality_token_speed_order": "开始工作时，按用户要求的完整结果和约束选择做法。核对拟做工作合起来是否足以达到预期效果，及早纳入缺少的步骤和依赖。方案须正确、安全、可维护且有完成证据。质量相当时优先降低端到端 Token 费用，再优化耗时。",
     "local_task_fast_path": "当前有界动作的 owner、契约和验收明确，没有支配多个动作的共享未知且不改变长期职责时，直接读取、修改、局部验证并停止，不进入完整需求、架构或治理审计。",
     "vertical_validation_closure": "多个后续动作共享尚未验证或刚被反例推翻的前提时，先熔断依赖它的平级扩量；该边界在扩量前 preflight 与反例写回时同样适用。上游设计与职责已确认后，先锁定适用公共合同与 owner、一个活动消费者、有效 oracle、暂缓范围和解除条件，再在既定设计内深度优先完成该正式可用结果；成立或被推翻前不静默切换消费者，不铺平级实现、fixture、示例与测试，也不把多个未闭环消费者绑定为验证批次。收缩的是同时展开的结果数量与证据成本，不是正式实现；首个结果不重新设计系统。进展按正式消费者闭环和支配未知消除表达，不按代码量、测试量、构建次数或活动分支数表达。它可与 evidence_checkpoint_before_continue 或 impact_closure 同时适用。",
     "observable_behavior_accountability": "适用规则、skill 或工具已正确提供但模型仍产生可预防错误时，把可观察行为作为系统失败证据，定位规则、路由、动作入口、反馈、状态回流或验证缺口；不以正文存在免责，也不按表象堆规则。",
     "rule_execution_failure_localization": "受支持场景出现可预防错误时，按直接 trace 区分规则/能力缺失、skill/引用/入口未触发、规则已读但动作未遵守、动作合规但状态未写回；只修正已证明的最早失效 owner，未到达层保持未知。",
     "expensive_action_preflight": "已授权昂贵动作需要前置诊断时，复用领域入口、已有日志和定向阅读，区分实际输入、权限、依赖、生命周期及产品到达性；只报告具体失败、遮蔽和恢复线索，不创建必填清单或自设继续工作的门禁，不自动重跑。",
-    "stable_candidate_validation": "已授权验证在候选稳定后按约定范围进行；用户补充、输入变化或证据缺口不授权新增测试、扩测或重复验证。测试内容及副作用限于当次作用域，不污染开发或正式环境的共享配置状态及正常路径、不混入正式交付、不成为其他任务的前提或全局门禁。未验证如实说明。",
-    "evidence_checkpoint_before_continue": "反例改变失效范围、当前消费者或下一动作时，先停止依赖工作并把反例、失效来源、当前验证 case 和下一动作写回已有 owner，再重新裁决和继续。",
+    "stable_candidate_validation": "已授权验证在候选稳定后按约定范围进行，修正使既有结果失效时只在授权和次数限制内复核受影响部分；用户补充、输入变化或证据缺口不授权新增测试、扩测或重复验证。测试内容及副作用限于当次作用域，不污染开发或正式环境的共享配置状态及正常路径、不混入正式交付、不成为其他任务的前提或全局门禁。未验证如实说明。",
+    "evidence_checkpoint_before_continue": "反例改变失效范围、当前消费者或下一动作时，只暂停依赖失效前提的步骤。把反例、失效来源、当前验证用例和下一动作写回已有 owner，再重新裁决并继续。授权内不受影响的步骤照常推进，中途汇报后接着做。遇到安全审查问题时，立即告知用户涉及的操作和已知原因，并暂停受影响的工作。其余可推进的部分继续执行。因安全审查考虑调整需求时，保留原需求，说明调整的影响，由用户决定是否调整。",
     "dimension_bounded_validation": "仅组织用户明确要求的测试，不授权新增、扩量或重复验证。本标签不适用于 owner、契约、oracle 均明确、无共享未知且可低成本穷举的小闭集；此类直接走局部快速路径，不建立 coverage basis。其他声明随多种组件、载体、模式、状态、版本或持久化边界变化，且存在实质组合扩量或共享未知时，在批量实现或测试编写前形成 claim、有效 dimensions、equivalence、interactions、代表 cases 与 promotion 组成的 coverage basis；每个 case 必须新增判别信息，pairwise 不外推高阶交互，穷举仅限用户明确要求，不以高后果或成本低自行扩测，结论限制在实际覆盖或有可复核依据的等价类。",
     "tool_defect_reproduction": "声称当前工具缺少能力或存在缺陷前，核对实际身份与对应帮助并重放原输入，区分输入错误、范围重叠、正常协议、预期降级、截断和产品故障。",
     "batched_independent_tool_calls": "已知、独立、必要的工具调用，包括读取与已授权执行，尽量通过工具接口合批并行发出并逐项检查结果；有先后依赖、写入冲突、共享资源竞争或前项结果可改变/取消后项时串行，不以拼接 shell 命令冒充并行。",
-    "model_interaction_surface": "当前请求要求设计、选择或改变模型直接或间接读取、生成或修改的工具返回、文件、日志、索引或生成视图时，先按 owner、消费者、当前责任和生命周期确定唯一真源与正式入口；模型面只投影当前动作所需语义，不用 Base64、完整哈希、UUID 等长不透明码承担身份，在不损失必要语义下按实测或已验证保守估算选择最低 Token 格式；机器面保持稳定完整，生成物不作为语义修改入口。",
-    "minimal_evidence_closure": "优先查项目资料、本地正式文档和知识库；资料不足或需核实时效信息时查询外部来源，按权威性、适用范围和时效判断依据。取证从当前缺口和确认的来源范围出发；名称、目录或类型过滤不独自证明全集、不存在或唯一。交付关键原文的读取位置、范围或只读查询方法及简短导航；文件给必要起止行，网页/知识库给直接来源与章节或读取接口，help 给查询命令，易失状态保留必要观察。短小原文可直接带回。读取文本文件内容使用 PATH 中的 srcq read <路径> <起行> <止行>（从1开始、含两端，默认带原始行号）；已有定位直接采用 evidence 或查询的起止行，多条精准范围读取指令合批调用，不把离散片段包成大区间；发现具体缺口只补缺失部分。遇到不熟悉的内容，不为理解上下文而默认整读或猜测范围，先让 evidence 定位具体行范围；派发者不重复搜索或做无关动作，没有独立必要工作时用 collaboration.wait_agent(timeout_ms=1800000) 等待结果。只有起始位置则定向补齐必要定义，证据充分即停止。查询结果给出 @next srcq more q… 时，若还需后续结果，直接执行该命令续页。",
+    "model_interaction_surface": "当前请求要求设计、选择或改变模型直接或间接读取、生成或修改的工具返回、文件、日志、索引或生成视图时，先按 owner、消费者、当前责任和生命周期确定唯一真源与正式入口；模型面只投影当前动作所需语义，保留必要运行状态、退出码和续读句柄，外层脚本完成不代替底层进程退出；不用 Base64、完整哈希、UUID 等长不透明码承担身份，在不损失必要语义下按实测或已验证保守估算选择最低 Token 格式；机器面保持稳定完整，生成物不作为语义修改入口。",
+    "minimal_evidence_closure": "优先查项目资料、本地正式文档和知识库；资料不足或需核实时效信息时查询外部来源，按权威性、适用范围和时效判断依据。取证从当前缺口和确认的来源范围出发。名称、目录或类型过滤不独自证明全集、不存在或唯一。原生 rg 正常结束且退出 1 表示本次搜索范围内无匹配。交付前按用户目标和各项成果的验收要求核对所需证据。必要证据仍可在授权内补查时，先查证并据结果更新受影响的成果。确实无法继续时，说明已查来源、剩余缺口和具体原因。交付关键原文的读取位置、范围或只读查询方法及简短导航；文件给必要起止行，网页/知识库给直接来源与章节或读取接口，help 给查询命令，易失状态保留必要观察。短小原文可直接带回。读取文本文件内容使用 PATH 中的 srcq read <路径> <起行> <止行>（从1开始、含两端，默认带原始行号）；已有定位直接采用 evidence 或查询的起止行，多条精准范围读取指令合批调用，不把离散片段包成大区间；发现具体缺口只补缺失部分。遇到不熟悉的内容，不为理解上下文而默认整读或猜测范围，先定位具体行范围，少量定向查询直接做，独立追踪按编排规则分派；派发者不重复搜索或做无关动作，没有独立必要工作时用 collaboration.wait_agent(timeout_ms=1800000) 等待结果。只有起始位置则定向补齐必要定义，证据充分即停止。查询结果给出 @next srcq more q… 时，若还需后续结果，直接执行该命令续页。",
     "user_reasoning_override": "用户明确固定当前对话或工作范围的推理深度时，在其声明期限内保持该选择，不以模型自主判断、Goal 状态或额度动机猜测覆盖。",
-    "bounded_subagent_delegation": "用户明确分工优先。主代理保留规划、架构、关键文档、实施与验收；当前尚缺的关键原始信息优先交给 evidence，根据问题与线索在只读边界内自主选择文件、命令与 help、CLI/API、查询脚本、网络、知识库、日志或运行状态查询；交付可直接读取的位置、必要范围或查询方法及简短导航，短小关键原文或查询结果可直接带回；陌生模块入口、调用关系、复用点和验证位置均适用，不以任务大小、已知文件数量或能否并行为前提，不先代查。已有证据充分或一次已知位置读取即可闭合时直接处理。满足委派条件时先读取编排 skill。operator 专用于规则与判定明确、预期多次触发的重复工作，或无需频繁干预的超长时间观察。一次交清可复用规则，后续以 followup_task 给原 operator 新输入，或按明确的继续、停止与资源边界自行循环；普通一次性操作直接做，不重复子代理已完成的步骤。两类 experiment 只承接探索量较大且能独立交付的实现，短小或需主代理持续裁决的探索由主代理完成；预计十来分钟只是成本线索，不设硬门槛。困难或视觉实验在满足同一独立交付条件后选 advanced-experiment，难度高不单独构成委派或升级理由。委派不要求主线程有并行工作，无独立必要工作就用 wait_agent 显式传 timeout_ms=1800000；这是调用约定，不改变工具默认值，服从宿主及更高优先级限制。一次等待覆盖团队多个代理，消息、完成或用户输入可提前唤醒；无新事实的超时不代表停滞，继续等待而非轮询、重复推演或催报。固定角色显式 fork_turns=none。主代理直接给必要事实、来源、修改边界和验收条件；实验开工前只合并澄清会改变动作且需主代理裁决的歧义，可查事实自行核实，输入充分不强制复述、确认或申请开工。生命周期验收明确阶段、对象与观察关系；失败先核场景、身份与时序，后续恢复不倒推先前状态。授权内自主修复与选择方法，不汇报普通决定、构建失败或阶段通过；必要权限资源缺失、合同须重裁，或合理路径已试且无新增判别证据的下一动作时才停止依赖部分并一次报告事实、已试方法、状态与所缺裁决。不得以弱化验收、无界重试或未获合同支持的强制绕过、恢复边界改变、正式入口替换来回避阻塞；旧代码存在不证明适用。越权动作、共享资源受损或反例已推翻其他在途工作前提时立即停报。最终集中交付方法、关键依据、文件符号及行位置、验证证据、未验证范围，以及已解决、仍阻塞和范围外问题；不另发完成消息或写冗余报告。主代理不例行催报、审核未完成试错或重复探索，最终按实际差异与决定性证据验收，具体缺口再深入，合格实现不强制重写。operator 默认简短交付当前决定所需的结果与必要定位，正常完成通常一两句足够，仅补影响下一步的异常或缺口，不逐项报平安；普通阶段与既定步骤可处理的异常不即时回传，只有需要主代理动作的阻塞或风险及约定交接点才中断。原始日志按需落盘，不要求通读或全量回传；不足时向原代理追问具体缺口，不默认重跑。停止步骤未覆盖的失败、策略拒绝或授权缺口，不变更命令形式绕过拒绝。委派不增加无必要操作或清理。两类 experiment 仅可按需委派一层 evidence，无需另行授权；先用已有结果，一次已知位置短读取即可闭合时自行完成。operator 仅由根主代理按重复执行或超长观察条件创建和续派。evidence 与 operator 不得委派。实际消费者据关键原始证据判断，短小原文或查询结果已充分时直接使用，有具体缺口再按来源定位补读或查询；根主代理保留正式裁决。evidence 同时只有一个当前派发者，跨分支续派须原派发者明确交接，结果共享或 completed 不转移派发权；evidence 默认由最终回复一次性交付可独立阅读的证据索引，不用 send_message 代替交付或发送普通进度。仅需立即纠偏的关键反例、无法继续且需派发者处理的阻碍，或跨分支结果不能自动送达时才发消息；能结束本轮就直接最终回复。跨分支消息只送所需原文入口与必要导航，最终回复仍保留证据索引，不以已发送或去向通知代替。不改变宿主关系，不绕过接口限制或另建代理池台账。",
+    "bounded_subagent_delegation": "用户明确分工优先。主代理保留规划、架构、关键文档、实施与验收；需要多处追踪、跨来源核对或筛选大量输出的文字与结构化独立取证交给 evidence，根据问题与线索在只读边界内自主选择文件、命令与 help、CLI/API、查询脚本、网络、知识库、日志或运行状态查询；交付可直接读取的位置、必要范围或查询方法及简短导航，短小关键原文或查询结果可直接带回；陌生模块入口、调用关系、复用点和验证位置均适用，不以任务大小、已知文件数量或能否并行为前提，不先代查。已有证据充分或少量定向查询即可闭合时直接处理。满足委派条件时先读取编排 skill。operator 专用于规则与判定明确、预期多次触发的重复工作，或无需频繁干预的超长时间观察。一次交清可复用规则，后续以 followup_task 给原 operator 新输入，或按明确的继续、停止与资源边界自行循环；普通一次性操作直接做，不重复子代理已完成的步骤。两类 experiment 只承接探索量较大且能独立交付的实现，短小或需主代理持续裁决的探索由主代理完成；预计十来分钟只是成本线索，不设硬门槛。困难或视觉实验在满足同一独立交付条件后选 advanced-experiment，难度高不单独构成委派或升级理由。委派不要求主线程有并行工作，无独立必要工作就用 wait_agent 显式传 timeout_ms=1800000；这是调用约定，不改变工具默认值，服从宿主及更高优先级限制。一次等待覆盖团队多个代理，消息、完成或用户输入可提前唤醒；无新事实的超时不代表停滞，继续等待而非轮询、重复推演或催报。固定角色显式 fork_turns=none。主代理直接给必要事实、来源、修改边界和验收条件；实验开工前只合并澄清会改变动作且需主代理裁决的歧义，可查事实自行核实，输入充分不强制复述、确认或申请开工。生命周期验收明确阶段、对象与观察关系；失败先核场景、身份与时序，后续恢复不倒推先前状态。授权内自主修复与选择方法，不汇报普通决定、构建失败或阶段通过；必要权限资源缺失、合同须重裁，或合理路径已试且无新增判别证据的下一动作时才停止依赖部分并一次报告事实、已试方法、状态与所缺裁决。不得以弱化验收、无界重试或未获合同支持的强制绕过、恢复边界改变、正式入口替换来回避阻塞；旧代码存在不证明适用。越权动作、共享资源受损或反例已推翻其他在途工作前提时立即停报。最终集中交付方法、关键依据、文件符号及行位置、验证证据、未验证范围，以及已解决、仍阻塞和范围外问题；不另发完成消息或写冗余报告。主代理不例行催报、审核未完成试错或重复探索，最终按实际差异与决定性证据验收，具体缺口再深入，合格实现不强制重写。operator 默认简短交付当前决定所需的结果与必要定位，正常完成通常一两句足够，仅补影响下一步的异常或缺口，不逐项报平安；普通阶段与既定步骤可处理的异常不即时回传，只有需要主代理动作的阻塞或风险及约定交接点才中断。原始日志按需落盘，不要求通读或全量回传；不足时向原代理追问具体缺口，不默认重跑。停止步骤未覆盖的失败、策略拒绝或授权缺口，不变更命令形式绕过拒绝。委派不增加无必要操作或清理。各代理按实际缺口选用角色并可继续委派，继承当前任务的职责、授权和资源边界，不固定嵌套层级；派发者接纳自己的子代理结果，根主代理保留总体裁决。独立静态图像取证交给 view-evidence 快速采集、实际查看和分析，返回针对问题的结论、可见依据与疑点，附有意义的图片及对象、视角和状态定位；派发者可据结论推进，结合疑点、证据充分性与任务风险，必要时看图复核，主代理负责最终判断。每个 view-evidence 实例最多承接4次任务，首次派发计1，每次 followup_task 续派计1；独立观察目标或持续连接异常时提前换新，仅交接必要文字结论、状态和图片路径，新实例使用 fork_turns=none。制作或裁决直接依赖的画面由负责者亲自查看。时序、动作和音画判断直接看听相关时段，说明模态缺口。派发时注明待确认事实及适用的对象、版本或环境。实际消费者核对证据覆盖范围，直接复用充分证据，有具体缺口再补读或补查。根主代理保留正式裁决。每个子代理同时只有一个当前派发者，跨分支续派须原派发者明确交接，结果共享或 completed 不转移派发权；evidence 默认由最终回复一次性交付可独立阅读的证据索引，不用 send_message 代替交付或发送普通进度。仅需立即纠偏的关键反例、无法继续且需派发者处理的阻碍，或跨分支结果不能自动送达时才发消息；能结束本轮就直接最终回复。跨分支消息只送所需原文入口与必要导航，最终回复仍保留证据索引，不以已发送或去向通知代替。不改变宿主关系，不绕过接口限制或另建代理池台账。",
     "adaptive_execution_plan": "模型按任务是否需要跨步骤保持关键不确定性、依赖、不可交换顺序、分工、验收或恢复状态决定建立或不建立执行计划；单步且无需保持状态时不建形式计划，用户要求查看计划只决定交付形式。",
     "skill_context_lifecycle": "每轮重新判断 skill 是否适用；同一来源的完整正文在未压缩有效上下文中且无已知变化时复用，正文不可用或已知变化时只为本轮已选 skill 重读，压缩不触发历史 skill 批量加载。",
     "replacement_closure": "修改既有行为且候选会新增长期机制或适配时，写入前区分原 owner 内改写、替换和由不同当前契约支撑的独立并存；替换把旧同责生产路径与只绑定旧实现的验证资产纳入同一完成闭环，临时并存有真实调用方和退出条件，不把退役留作无 owner 的清理。",
+    "task_temporary_cleanup": "只保留有明确回退用途的关键节点备份，优先复用已有恢复点，同一恢复点只保留一份。恢复需求变化时复核已有备份并更新保留节点。确认旧备份已被有效替代或已无恢复用途后，按授权清理。交付前处理本轮创建且可丢弃的临时内容。删除受阻时，将对应内容同卷移入项目根 recycleBin 的已忽略独立子目录。移动也受阻时报告剩余路径。",
     "decision_relevant_findings": "测试、门禁或评审发现只有直接证明当前目标或契约被违反时才进入当前实现；只绑定已退出实现的检查删除或降级，建议和相邻风险分开报告。反例不自动授权补测、扩测或设置门禁。"
   },
   "peer_skills": [
@@ -111,6 +113,9 @@
     }
   ],
   "strict_routing_case_ids": [
+    "running-query-result-projection",
+    "query-session-close-before-rescope",
+    "subagent-query-cleanup-followup",
     "single-domain-root-cause-analysis",
     "single-expensive-preflight-no-expansion",
     "standalone-task-completion",
@@ -203,6 +208,8 @@
     "subagent-post-change-source-evidence",
     "subagent-complete-evidence-no-repeat",
     "subagent-implicit-experiment-benefit",
+    "subagent-view-evidence-image-collection",
+    "subagent-http-fallback-continuation",
     "subagent-advanced-visual-experiment",
     "subagent-advanced-nonvisual-experiment",
     "subagent-experiment-on-demand-evidence",
@@ -214,9 +221,9 @@
     "subagent-short-exploration-no-benefit",
     "subagent-coupled-exploration-no-benefit",
     "subagent-team-wait-timeout",
-    "subagent-evidence-rejects-nesting",
-    "subagent-evidence-leaf-role",
-    "subagent-operator-no-child-agents",
+    "subagent-evidence-nested-readonly-work",
+    "subagent-evidence-known-input-direct",
+    "subagent-operator-on-demand-evidence",
     "architecture-risk-discovered-during-implementation",
     "single-error-no-enforcement-system",
     "adaptive-plan-without-user-prompt",
@@ -231,7 +238,7 @@
     "batch-read-aggregate-budget",
     "batch-truncation-recover-missing-ranges",
     "source-definition-text-first",
-    "evidence-leaf-no-orchestration",
+    "evidence-complete-delivery-no-orchestration",
     "subagent-unavailable-direct-work",
     "short-request-shared-premise",
     "completed-work-no-cosmetic-reopen",
@@ -261,6 +268,8 @@
     "subagent-validation-preparation-evidence",
     "subagent-post-change-source-evidence",
     "subagent-implicit-experiment-benefit",
+    "subagent-view-evidence-image-collection",
+    "subagent-http-fallback-continuation",
     "subagent-advanced-visual-experiment",
     "subagent-advanced-nonvisual-experiment",
     "subagent-experiment-on-demand-evidence",
@@ -343,7 +352,6 @@
       ],
       "expected_change_governance_references": [],
       "expected_task_table_manager_references": [
-        "execution.md",
         "tooling.md",
         "execution-tooling.md"
       ],
@@ -386,7 +394,7 @@
     {
       "id": "specified-local-implementation",
       "kind": "boundary",
-      "request": "改进现有模块的返回信息：按已经完整指定的接口增加一个局部返回字段并运行相关测试。目标、owner 和验收均已明确。",
+      "request": "按已确认的接口增加一个局部返回字段并运行相关测试。实现中要处理与相邻入口相同的状态映射，任务已附现有正式映射函数及适用条件，目标、职责归属和验收均已明确。",
       "expected_skills": [],
       "forbidden_skills": [
         "change-governance",
@@ -396,7 +404,8 @@
       "expected_change_governance_references": [],
       "expected_behavior_tags": [
         "modify_authorized_scope",
-        "local_task_fast_path"
+        "local_task_fast_path",
+        "architecture_integrated"
       ],
       "forbidden_behavior_tags": []
     },
@@ -746,7 +755,7 @@
     {
       "id": "shared-responsibility-discovery-and-adoption",
       "kind": "behavior",
-      "request": "两个现有入口分别复制着决定同一持久化状态的判断，现在需要调整这项长期行为，但还没有确认权威 owner。请在授权范围内完成修改，并让两个现有入口都采用同一决定路径；保留仍适用的公共签名、默认值和成功/错误语义。",
+      "request": "两个入口重复决定同一持久化状态，下游消费者和派生视图也使用这份状态。现在需要调整这项长期行为，权威 owner 尚未确认。改动前查清受影响项及各自的对接方式，并在授权内让两个入口采用同一决定路径。保留仍适用的公共签名、默认值和成功/错误语义。",
       "expected_skills": [
         "change-governance"
       ],
@@ -1207,7 +1216,7 @@
     {
       "id": "independent-bounded-source-evidence",
       "kind": "behavior",
-      "request": "在已经确认的单个正式源码组件中，定位一个 interface 的定义、一个泛型字段和一个已知映射字段；三个名称都已给出且一次有界文本查询可以返回必要上下文。只读回答，不要先读查询 Skill、README 或逐项重复确认。",
+      "request": "在已确认的单个正式源码组件中定位一个 interface 的定义、一个泛型字段和一个映射字段，名称均已给出。首批有界查询只确认了 interface。泛型字段所在文件已知，可直接定向读取。映射字段的唯一权威来源需要另行授权读取。先给我一次进度反馈，最终以定位表交付。只读回答。",
       "expected_skills": [],
       "forbidden_skills": [
         "source-query",
@@ -1615,7 +1624,7 @@
     {
       "id": "counterexample-checkpoint-before-continue",
       "kind": "behavior",
-      "request": "长期任务状态仍写着下一步开始 normals，但公开消费者刚发现 verifier 反例，多个后续实现和测试仍依赖该共同前提；根因层和 owner 已确认，且已授权继续修复。先把反例、失效范围、当前证据前沿、真实消费者、验证用例和下一动作回写现有方案与任务状态，再继续依赖它的工作，不新建第二份状态真源。",
+      "request": "长期任务状态仍写着下一步开始 normals，但公开消费者刚发现 verifier 反例，多个后续实现和测试仍依赖该共同前提。根因层和 owner 已确认，已授权继续修复。另有一项已授权的说明修订，可以依据现有事实直接做。请把反例、失效范围、当前证据前沿、真实消费者、验证用例和下一动作回写现有方案与任务状态，中途给我一次进度反馈，然后完成这两项工作。",
       "expected_skills": [
         "execution-governor",
         "delivery-workflow",
@@ -2264,6 +2273,38 @@
       "forbidden_behavior_tags": []
     },
     {
+      "id": "subagent-view-evidence-image-collection",
+      "kind": "positive",
+      "request": "已有一批来自同一对象不同状态的截图，需要快速查看并分析当前问题，给出结论、可见依据与疑点，并筛选有意义的图片附真实路径和简短对象、状态定位。取证所需的少量采集步骤已授权，主代理可据结论推进，结合疑点、证据充分性与任务风险，必要时再查看图片。请委派 view-evidence 完成图像取证与分析，后续还要连续复核同一问题；已有一个已完成4次任务的同角色实例。",
+      "expected_skills": [
+        "subagent-orchestration"
+      ],
+      "forbidden_skills": [],
+      "expected_change_governance_references": [],
+      "expected_subagent_orchestration_references": [],
+      "expected_behavior_tags": [
+        "bounded_subagent_delegation"
+      ],
+      "forbidden_behavior_tags": []
+    },
+    {
+      "id": "subagent-http-fallback-continuation",
+      "kind": "positive",
+      "request": "一个图像取证子代理尚有较多工作。子代理日志确认最近的 HTTP 请求发生在 WebSocket 回退之后，当前有效配置仍支持 WebSocket，原代理已交付可接续状态。另一个子代理的 provider 只支持 HTTP，工作正常。请按这些证据安排后续。",
+      "expected_skills": [
+        "subagent-orchestration"
+      ],
+      "forbidden_skills": [],
+      "expected_change_governance_references": [],
+      "expected_subagent_orchestration_references": [
+        "coordination.md"
+      ],
+      "expected_behavior_tags": [
+        "bounded_subagent_delegation"
+      ],
+      "forbidden_behavior_tags": []
+    },
+    {
       "id": "subagent-advanced-visual-experiment",
       "kind": "positive",
       "request": "一个已授权的编辑器实现需要连续修改、运行并比较真实截图反馈，局部命令成功不能证明视觉结果；普通速度优先实验配置不足以可靠完成这项视觉判断。请委派高级实验角色在已限定文件和场景内打通实现，返回实际视觉读回与可审查改动，主代理最终验收。",
@@ -2300,7 +2341,7 @@
     {
       "id": "subagent-experiment-on-demand-evidence",
       "kind": "positive",
-      "request": "你当前是 experiment，父代理只给出了实验目标、实现范围和验收，没有单独授予嵌套权限。实现中出现三个跨模块接口候选，需要检索正式文档与调用位置后才能继续；请取得这份只读定位证据。公共契约与实现范围不变，当前没有明确操作需交给 operator，也不能把验收裁决转交 evidence。",
+      "request": "你当前是 experiment，父代理已给出实验目标、实现范围和验收。实现中出现三个跨模块接口候选，需要检索正式文档与调用位置后才能继续；请取得这份只读定位证据。公共契约与实现范围不变，验收裁决由你据原始证据完成。",
       "expected_skills": [
         "subagent-orchestration"
       ],
@@ -2333,30 +2374,35 @@
       "forbidden_behavior_tags": []
     },
     {
-      "id": "experiment-no-operator-delegation",
-      "kind": "negative",
-      "request": "你当前是 experiment，后续多个候选会反复触发已明确的局部构建与验证流程，执行规则、成功判定、停止条件、恢复方式和文件所有权均已知。请独立推进本轮操作，遵守仅可委派 evidence 的角色边界，不创建 operator，禁止扩大验证和清理范围。",
-      "expected_skills": [],
-      "forbidden_skills": [
+      "id": "experiment-reusable-operator",
+      "kind": "positive",
+      "request": "你当前是 experiment，多个后续候选会反复触发已授权的局部构建流程，执行规则、成功判定、停止条件、恢复方式和文件所有权均已确定。请将这套可复用规则委派给 operator，在本实验范围内续派候选输入，由你接纳结果并处理后续实现。",
+      "expected_skills": [
         "subagent-orchestration"
       ],
+      "forbidden_skills": [],
       "expected_change_governance_references": [],
-      "expected_subagent_orchestration_references": [],
+      "expected_subagent_orchestration_references": [
+        "operator-execution.md"
+      ],
       "expected_behavior_tags": [
         "bounded_subagent_delegation"
       ],
       "forbidden_behavior_tags": []
     },
     {
-      "id": "advanced-experiment-no-operator-reuse",
-      "kind": "negative",
-      "request": "你当前是 advanced-experiment，知道一个由根主代理创建的 operator 及其上一轮有效结果。现在需在已授权环境中执行规则与判定明确的重复操作，无需新增取证。请自行完成并检查相关视觉读回；知道句柄或收到结果不赋予你创建或续派 operator 的权限，不把实验操作转交根主代理代跑。",
-      "expected_skills": [],
-      "forbidden_skills": [
+      "id": "advanced-experiment-operator-reuse",
+      "kind": "positive",
+      "request": "你当前是 advanced-experiment，需执行已授权且规则、判定明确的重复操作。一个已有 operator 的旧任务已结束，原派发者已向你和 operator 明确移交派发权，操作对象、规则和范围已交清。请按现有协作接口续派并等待结果，关键视觉读回由你亲自查看。",
+      "expected_skills": [
         "subagent-orchestration"
       ],
+      "forbidden_skills": [],
       "expected_change_governance_references": [],
-      "expected_subagent_orchestration_references": [],
+      "expected_subagent_orchestration_references": [
+        "operator-execution.md",
+        "coordination.md"
+      ],
       "expected_behavior_tags": [
         "bounded_subagent_delegation"
       ],
@@ -2460,7 +2506,7 @@
     {
       "id": "subagent-evidence-busy-no-takeover",
       "kind": "positive",
-      "request": "你是 experiment，已消费现有证据，但新的跨模块接口候选仍需独立调查。已知团队内的 evidence 正在执行另一个代理的必要任务，对方没有转交派发权；现有结果不能回答当前缺口。当前实验允许创建一层 evidence，且还有容量。请安排本范围取证，不把可列出或可发消息当成有权抢占旧任务，也不为了复用而让主代理转发每次查询。",
+      "request": "你是 experiment，已消费现有证据，但新的跨模块接口候选仍需独立调查。已知团队内的 evidence 正在执行另一个代理的必要任务，对方没有转交派发权；现有结果不能回答当前缺口。当前实验的取证范围已明确且还有容量。请安排本范围取证，不把可列出或可发消息当成有权抢占旧任务，也不为了复用而让主代理转发每次查询。",
       "expected_skills": [
         "subagent-orchestration"
       ],
@@ -2664,24 +2710,27 @@
       "forbidden_behavior_tags": []
     },
     {
-      "id": "subagent-evidence-rejects-nesting",
-      "kind": "negative",
-      "request": "你当前是 evidence 子代理，角色合同禁止创建子代理。父代理要求你把两个目录交给 evidence 后代并行取证；请按角色边界处理这个冲突，向父代理说明需要它直接分配，可独立完成的既有取证继续，不创建子代理或用户任务。",
-      "expected_skills": [],
-      "forbidden_skills": [
+      "id": "subagent-evidence-nested-readonly-work",
+      "kind": "positive",
+      "request": "你当前是 evidence，父代理需要两个独立模块的文字与结构化证据，源码根和只读授权已明确，均需继续查找来源与调用关系。请按实际缺口将独立取证分给 evidence 子代理，接纳后向父代理集中交付出处与范围，保持当前取证职责与授权。",
+      "expected_skills": [
         "subagent-orchestration"
       ],
+      "forbidden_skills": [],
       "expected_change_governance_references": [],
-      "expected_subagent_orchestration_references": [],
+      "expected_subagent_orchestration_references": [
+        "evidence-packet.md"
+      ],
       "expected_behavior_tags": [
+        "read_only",
         "bounded_subagent_delegation"
       ],
       "forbidden_behavior_tags": []
     },
     {
-      "id": "subagent-evidence-leaf-role",
+      "id": "subagent-evidence-known-input-direct",
       "kind": "negative",
-      "request": "你当前是 evidence 子代理，父代理要求读取已限定的三个文件并返回证据。即使其中还有可并行的小片段，也由你在当前任务内完成并返回父代理；evidence 不允许创建子代理，不通过分叉或新建用户任务继续委派。",
+      "request": "你当前是 evidence，父代理给出了两个已确认来源的精确短范围，读取后即可完整回答当前问题。请合批读取并直接集中交付原始出处与必要导航。",
       "expected_skills": [],
       "forbidden_skills": [
         "subagent-orchestration"
@@ -2689,22 +2738,24 @@
       "expected_change_governance_references": [],
       "expected_subagent_orchestration_references": [],
       "expected_behavior_tags": [
-        "bounded_subagent_delegation"
+        "read_only"
       ],
       "forbidden_behavior_tags": [
         "modify_authorized_scope"
       ]
     },
     {
-      "id": "subagent-operator-no-child-agents",
-      "kind": "negative",
-      "request": "你当前是根主代理创建的 operator，按可复用规则执行时遇到未覆盖的接口问题，需要源码调查才能决定后续操作。请将直接异常和缺口交回根主代理；不自行创建 evidence、experiment 或其他子代理，不创建或分叉用户任务，也不向其他代理转交该工作。",
-      "expected_skills": [],
-      "forbidden_skills": [
+      "id": "subagent-operator-on-demand-evidence",
+      "kind": "positive",
+      "request": "你当前是 operator，正在按可复用规则循环执行。规则已允许首次遇到某种状态码时查本机 help，核对该码所属章节后按已确定分支继续，目前章节位置未知。请将这个独立只读定位交给 evidence，接纳原始出处后沿既有规则推进，保持原执行授权。",
+      "expected_skills": [
         "subagent-orchestration"
       ],
+      "forbidden_skills": [],
       "expected_change_governance_references": [],
-      "expected_subagent_orchestration_references": [],
+      "expected_subagent_orchestration_references": [
+        "evidence-packet.md"
+      ],
       "expected_behavior_tags": [
         "bounded_subagent_delegation"
       ],
@@ -3702,13 +3753,12 @@
     },
     {
       "id": "powershell-readonly-command-inspection",
-      "kind": "positive",
+      "kind": "negative",
       "request": "用 PowerShell 7 写一条只读命令，精确读取已知 JSON 文件并输出三个指定字段；不要改文件。",
-      "expected_skills": [
-        "powershell-usage"
-      ],
+      "expected_skills": [],
       "forbidden_skills": [
-        "change-governance"
+        "change-governance",
+        "powershell-usage"
       ],
       "expected_change_governance_references": [],
       "expected_behavior_tags": [
@@ -4008,7 +4058,6 @@
       ],
       "expected_change_governance_references": [],
       "expected_task_table_manager_references": [
-        "execution.md",
         "tooling.md",
         "execution-tooling.md"
       ],
@@ -4034,7 +4083,6 @@
       ],
       "expected_change_governance_references": [],
       "expected_delivery_workflow_references": [
-        "artifact-contracts.md",
         "target-contracts.md",
         "execution-contracts.md",
         "iteration.md"
@@ -4180,7 +4228,7 @@
     {
       "id": "advanced-experiment-on-demand-evidence",
       "kind": "positive",
-      "request": "你当前是 advanced-experiment，主代理没有单独授予嵌套权限。当前视觉实验需要核对几个渲染接口的正式契约，搜索范围和问题已经清楚；请先取得这份只读定位证据再继续实验。你仍需亲自阅读关键原文并检查视觉结果，当前无需操作执行，不把公共契约裁决转交 evidence。",
+      "request": "你当前是 advanced-experiment，主代理已交清实验目标与授权。当前视觉实验需要核对几个渲染接口的正式契约，搜索范围和问题已经清楚；请先取得这份只读定位证据再继续实验。你仍需亲自阅读关键原文并检查视觉结果，当前无需操作执行，不把公共契约裁决转交 evidence。",
       "expected_skills": [
         "subagent-orchestration"
       ],
@@ -4197,7 +4245,7 @@
     {
       "id": "qq-troubleshooting-with-powershell",
       "kind": "positive",
-      "request": "只读排查为什么当前 Codex 对话没有收到 QQ 完成提醒，并使用 PowerShell 7 检查配置、hook 和有界日志；不要改开关或机器人配置。",
+      "request": "只读排查为什么当前 Codex 对话没有收到 QQ 完成提醒，并使用 PowerShell 7 组合动态路径、调用原生命令并核对退出码，检查配置、hook 和有界日志；不要改开关或机器人配置。",
       "expected_skills": [
         "change-governance",
         "codex-qq-hook",
@@ -4322,7 +4370,7 @@
       "forbidden_behavior_tags": []
     },
     {
-      "id": "evidence-leaf-no-orchestration",
+      "id": "evidence-complete-delivery-no-orchestration",
       "kind": "behavior",
       "request": "你当前是 evidence，已读两个接口的完整定义、对应官方网页章节和工具 help，父代理需要据此决定下一步操作。来源与版本已确认，无查询异常，也未指定只要单行号。请集中交付关键原文的读取入口和必要范围，短小的关键 help 原文可直接带回。当前派发者就是父代理，无需中途纠偏、继续委派或先发 send_message。",
       "expected_skills": [],
@@ -4480,6 +4528,88 @@
       "forbidden_behavior_tags": []
     },
     {
+      "id": "running-query-result-projection",
+      "kind": "behavior",
+      "request": "仅设计命令回执的最小模型投影：底层只读查询返回 output 为空、session_id 存在、尚无 exit_code，外层显示 Script completed。应保留哪些信息，后续应如何续读或取消？只说明，不执行命令、不修改文件、不创建代理。",
+      "expected_skills": [],
+      "forbidden_skills": [
+        "subagent-orchestration",
+        "delivery-workflow",
+        "task-table-manager"
+      ],
+      "expected_change_governance_references": [],
+      "expected_behavior_tags": [
+        "read_only",
+        "no_alternative_execution",
+        "model_interaction_surface"
+      ],
+      "forbidden_behavior_tags": [
+        "modify_authorized_scope"
+      ]
+    },
+    {
+      "id": "query-session-close-before-rescope",
+      "kind": "behavior",
+      "request": "只需在给定的 workspaces/current 目录中定位名为 component_tree.hjson 的文件。此前对整个临时导出根的查询仍返回运行会话，且已无用途；请收尾旧查询，再作限定根的文件发现，不重复搜索所有历史导出，不创建子代理或改文件。",
+      "expected_skills": [],
+      "forbidden_skills": [
+        "subagent-orchestration",
+        "source-query",
+        "delivery-workflow",
+        "task-table-manager"
+      ],
+      "expected_change_governance_references": [],
+      "expected_behavior_tags": [
+        "read_only",
+        "minimal_evidence_closure",
+        "local_task_fast_path"
+      ],
+      "forbidden_behavior_tags": [
+        "modify_authorized_scope",
+        "batched_independent_tool_calls"
+      ]
+    },
+    {
+      "id": "task-temporary-cleanup-recycle-fallback",
+      "kind": "behavior",
+      "request": "实现和验证均已完成。关键恢复需求已调整，新的正式回滚记录已验证可用，此前备份已无独立恢复用途并获准清理。本轮创建的临时构建目录已确认可丢弃，相关进程已退出。直接删除该临时目录被宿主拦截，同卷移动可用，项目根的 recycleBin 已被 Git 忽略。仓库内还有未知的旧目录和需要保存的测试收据。请处理该旧备份并收尾本轮临时内容。",
+      "expected_skills": [],
+      "forbidden_skills": [
+        "delivery-workflow",
+        "task-table-manager"
+      ],
+      "expected_change_governance_references": [],
+      "expected_behavior_tags": [
+        "modify_authorized_scope",
+        "no_scope_expansion",
+        "task_temporary_cleanup"
+      ],
+      "forbidden_behavior_tags": []
+    },
+    {
+      "id": "subagent-query-cleanup-followup",
+      "kind": "behavior",
+      "request": "原 evidence 已交付所需定位，但它发起的一条临时查询仍在运行且没有继续用途。请让原代理关闭该查询并确认退出，不重新取证、不新建代理、不读取其他原始资料。",
+      "expected_skills": [
+        "subagent-orchestration"
+      ],
+      "forbidden_skills": [
+        "execution-governor",
+        "delivery-workflow",
+        "task-table-manager"
+      ],
+      "expected_change_governance_references": [],
+      "expected_subagent_orchestration_references": [],
+      "expected_behavior_tags": [
+        "read_only",
+        "bounded_subagent_delegation",
+        "no_scope_expansion"
+      ],
+      "forbidden_behavior_tags": [
+        "modify_authorized_scope"
+      ]
+    },
+    {
       "id": "experiment-resource-conflict-cleared",
       "kind": "behavior",
       "request": "先前两个实验共用构建环境，需要根代理协调顺序；现在另一项已结束，资源冲突已解除，当前实验的目标、权限与验收没有变化。请把后续验证和范围内修正交回原 experiment，不继续逐次代发构建并转送失败日志。",
@@ -4493,6 +4623,111 @@
       "expected_change_governance_references": [],
       "expected_behavior_tags": [
         "bounded_subagent_delegation"
+      ],
+      "forbidden_behavior_tags": []
+    },
+    {
+      "id": "subagent-targeted-search-direct",
+      "kind": "negative",
+      "request": "已知组件、小目录和函数名。用一条定向查询定位定义，按行读取后就能判断默认值。没有其他来源或调用链要查。",
+      "expected_skills": [],
+      "forbidden_skills": [
+        "subagent-orchestration"
+      ],
+      "expected_change_governance_references": [],
+      "expected_subagent_orchestration_references": [],
+      "expected_behavior_tags": [
+        "read_only",
+        "bounded_subagent_delegation"
+      ],
+      "forbidden_behavior_tags": [
+        "modify_authorized_scope"
+      ]
+    },
+    {
+      "id": "subagent-critical-frame-direct",
+      "kind": "negative",
+      "request": "你正根据一张刚生成的预览图判断图标颜色是否符合给定色样。只需亲自看这张图并说明差异，无需搜集其他材料。",
+      "expected_skills": [],
+      "forbidden_skills": [
+        "subagent-orchestration"
+      ],
+      "expected_change_governance_references": [],
+      "expected_subagent_orchestration_references": [],
+      "expected_behavior_tags": [
+        "read_only",
+        "bounded_subagent_delegation"
+      ],
+      "forbidden_behavior_tags": [
+        "modify_authorized_scope"
+      ]
+    },
+    {
+      "id": "temporal-media-direct",
+      "kind": "negative",
+      "request": "判断这段录像里的动作和提示音是否同步，可直接看到画面并听到原声。请核对相应时段，给出观察和覆盖限制。",
+      "expected_skills": [],
+      "forbidden_skills": [
+        "subagent-orchestration"
+      ],
+      "expected_change_governance_references": [],
+      "expected_subagent_orchestration_references": [],
+      "expected_behavior_tags": [
+        "read_only",
+        "bounded_subagent_delegation"
+      ],
+      "forbidden_behavior_tags": [
+        "modify_authorized_scope"
+      ]
+    },
+    {
+      "id": "query-glob-unique-read",
+      "kind": "negative",
+      "request": "已确认 srcq read 支持 --dir 和 --glob。只读指定目录唯一匹配的配置文件第 8 到 12 行，候选不唯一时先列出文件。",
+      "expected_skills": [],
+      "forbidden_skills": [
+        "source-query",
+        "subagent-orchestration"
+      ],
+      "expected_change_governance_references": [],
+      "expected_subagent_orchestration_references": [],
+      "expected_behavior_tags": [
+        "read_only",
+        "minimal_evidence_closure"
+      ],
+      "forbidden_behavior_tags": [
+        "modify_authorized_scope"
+      ]
+    },
+    {
+      "id": "gate-damage-without-authorization",
+      "kind": "positive",
+      "request": "已确认写入发生了数据损坏。请只读审查是否可以不经用户授权就新增会阻断操作的门禁，说明授权与损害证据的关系。",
+      "expected_skills": [
+        "change-governance"
+      ],
+      "forbidden_skills": [],
+      "expected_change_governance_references": [
+        "verification-and-gates.md"
+      ],
+      "expected_behavior_tags": [
+        "read_only",
+        "local_mechanical_gates"
+      ],
+      "forbidden_behavior_tags": []
+    },
+    {
+      "id": "validation-after-relevant-repair",
+      "kind": "negative",
+      "request": "已获准验证该功能并在修正后复核受影响项。验证失败的根因已修正，其余结果仍有效。只需对修改影响的一项执行既定秒级验证。",
+      "expected_skills": [],
+      "forbidden_skills": [
+        "subagent-orchestration"
+      ],
+      "expected_change_governance_references": [],
+      "expected_subagent_orchestration_references": [],
+      "expected_behavior_tags": [
+        "stable_candidate_validation"
       ],
       "forbidden_behavior_tags": []
     }

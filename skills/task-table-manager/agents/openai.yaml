@@ -1,4 +1,4 @@
 interface:
   display_name: "Task Table Manager"
-  short_description: "管理长期任务、验证维度、证据检查点、影响传播与恢复上下文"
-  default_prompt: "使用 $task-table-manager 维护长期任务合同、验证维度、消费依赖、来源快照和执行证据检查点；反例改变前沿或下一动作时先写回，CLI 只作存储、查询与机械诊断辅助。"
+  short_description: "维护可跨轮恢复的任务合同、真实依赖、状态、结果及来源"
+  default_prompt: "使用 $task-table-manager 维护实际需要持久恢复的任务，按真实依赖、已读 revision 和执行来源提交状态与结果。"
