@@ -21,7 +21,8 @@
       { "id": "agent:advanced-experiment", "path": "agents/advanced-experiment.toml", "kind": "file", "modes": ["DirectCompatibility", "Plugin"], "requires_portable_settings": true },
       { "id": "agent:evidence", "path": "agents/evidence.toml", "kind": "file", "modes": ["DirectCompatibility", "Plugin"], "requires_portable_settings": true },
       { "id": "agent:experiment", "path": "agents/experiment.toml", "kind": "file", "modes": ["DirectCompatibility", "Plugin"], "requires_portable_settings": true },
-      { "id": "agent:operator", "path": "agents/operator.toml", "kind": "file", "modes": ["DirectCompatibility", "Plugin"], "requires_portable_settings": true }
+      { "id": "agent:operator", "path": "agents/operator.toml", "kind": "file", "modes": ["DirectCompatibility", "Plugin"], "requires_portable_settings": true },
+      { "id": "agent:view-evidence", "path": "agents/view-evidence.toml", "kind": "file", "modes": ["DirectCompatibility", "Plugin"], "requires_portable_settings": true }
     ],
     "retired": [
       { "id": "skill:ast-grep-token-safe", "path": "skills/ast-grep-token-safe", "kind": "directory", "modes": ["DirectCompatibility", "Plugin"], "requires_portable_settings": false, "since": "045656f", "reason": "replaced by the unified source-query owner", "replaced_by": "skill:source-query", "legacy_import": true },
@@ -49,7 +50,6 @@
       { "id": "config:agents/default_subagent_model", "table": "agents", "key": "default_subagent_model" },
       { "id": "config:agents/default_subagent_reasoning_effort", "table": "agents", "key": "default_subagent_reasoning_effort" },
       { "id": "config:features/hooks", "table": "features", "key": "hooks" },
-      { "id": "config:features/multi_agent", "table": "features", "key": "multi_agent" },
       { "id": "config:features/js_repl", "table": "features", "key": "js_repl" },
       { "id": "config:desktop/conversationdetailmode", "table": "desktop", "key": "conversationDetailMode" },
       { "id": "config:desktop/followupqueuemode", "table": "desktop", "key": "followUpQueueMode" },
@@ -58,7 +58,9 @@
       { "id": "config:desktop/show-context-window-usage", "table": "desktop", "key": "show-context-window-usage" },
       { "id": "config:desktop/enabled-reasoning-efforts", "table": "desktop", "key": "enabled-reasoning-efforts" }
     ],
-    "retired": [],
+    "retired": [
+      { "id": "config:features/multi_agent", "table": "features", "key": "multi_agent", "since": "2026-12-02", "reason": "Codex defaults to enabling the V1 fallback; agents.enabled controls whether subagent tools are enabled" }
+    ],
     "transferred": [
       { "id": "config:root/model", "table": "", "key": "model", "since": "302c1a0", "reason": "ownership transferred to the target host", "legacy_import": true },
       { "id": "config:root/model_reasoning_effort", "table": "", "key": "model_reasoning_effort", "since": "302c1a0", "reason": "ownership transferred to the target host", "legacy_import": true },

@@ -5464,12 +5464,12 @@ def build_parser() -> argparse.ArgumentParser:
         subparsers,
         "completion-context",
         "分页取得最终复核证据，不裁决整体完成",
-        epilog="示例：taskctl completion-context --task-dir <工作目录> --target-id T001",
+        epilog="示例：taskctl completion-context --task-dir <工作目录> --target-id REQ-001",
     )
     add_common(completion_parser)
     add_limit(completion_parser)
-    completion_parser.add_argument("--after-id", help="从该目标任务 ID 之后继续目标目录分页")
-    completion_parser.add_argument("--target-id", help="只展开一个目标任务的完整复核证据")
+    completion_parser.add_argument("--after-id", help="目标目录续页，传入上一页返回的复核目标 ID")
+    completion_parser.add_argument("--target-id", help="只展开指定复核目标的证据（REQ、AC 或 UDES ID）")
     completion_parser.add_argument("--candidate-after-id", help="继续指定 target 的候选证据分页；要求 --target-id")
     completion_parser.add_argument("--constraint-after-id", help="继续约束目录分页")
     completion_parser.add_argument("--deferred-after-id", help="继续延后项目录分页")

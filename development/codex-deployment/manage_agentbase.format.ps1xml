@@ -47,6 +47,14 @@
                 <ScriptBlock>if ($_.managed_payload_formally_deployed) { 'true' } else { 'false' }</ScriptBlock>
               </ListItem>
               <ListItem>
+                <ItemSelectionCondition><ScriptBlock>$_.deployment_scope -eq 'selected_assets'</ScriptBlock></ItemSelectionCondition>
+                <Label>scope</Label><PropertyName>deployment_scope</PropertyName>
+              </ListItem>
+              <ListItem>
+                <ItemSelectionCondition><ScriptBlock>$_.deployment_scope -eq 'selected_assets'</ScriptBlock></ItemSelectionCondition>
+                <Label>ids</Label><ScriptBlock>@($_.managed_asset_ids) -join ', '</ScriptBlock>
+              </ListItem>
+              <ListItem>
                 <ItemSelectionCondition><ScriptBlock>$_.original_recovery_state -ne 'not_available'</ScriptBlock></ItemSelectionCondition>
                 <Label>original_recovery</Label><PropertyName>original_recovery_state</PropertyName>
               </ListItem>
@@ -92,6 +100,14 @@
               <ListItem>
                 <Label>deployed</Label>
                 <ScriptBlock>'true'</ScriptBlock>
+              </ListItem>
+              <ListItem>
+                <ItemSelectionCondition><ScriptBlock>$_.deployment_scope -eq 'selected_assets'</ScriptBlock></ItemSelectionCondition>
+                <Label>scope</Label><PropertyName>deployment_scope</PropertyName>
+              </ListItem>
+              <ListItem>
+                <ItemSelectionCondition><ScriptBlock>$_.deployment_scope -eq 'selected_assets'</ScriptBlock></ItemSelectionCondition>
+                <Label>ids</Label><ScriptBlock>@($_.managed_asset_ids) -join ', '</ScriptBlock>
               </ListItem>
               <ListItem>
                 <Label>changed</Label>

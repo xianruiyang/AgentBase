@@ -7,7 +7,7 @@ function Get-ValidatedPortableAgentSources {
         throw "Portable Codex agents directory is missing: $Path"
     }
 
-    $expectedAgentNames = @("advanced-experiment", "evidence", "experiment", "operator")
+    $expectedAgentNames = @("advanced-experiment", "evidence", "experiment", "operator", "view-evidence")
     $entries = @(Get-ChildItem -LiteralPath $Path -Force | Sort-Object Name)
     $expectedFileNames = @($expectedAgentNames | ForEach-Object { "{0}.toml" -f $_ })
     $actualFileNames = @($entries.Name)

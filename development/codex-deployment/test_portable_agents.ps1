@@ -61,8 +61,9 @@ try {
     New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
 
     $baselineRoot = New-AgentFixture -Name "baseline"
-    if (@(Get-ValidatedPortableAgentSources -Path $baselineRoot).Count -ne 4) {
-        throw "Portable agent contract did not accept the current four semantic roles"
+    $expectedCount = @(Get-ChildItem -LiteralPath (Join-Path $ProjectRoot 'global/agents') -Filter '*.toml' -File).Count
+    if (@(Get-ValidatedPortableAgentSources -Path $baselineRoot).Count -ne $expectedCount) {
+        throw "Portable agent contract did not accept the current semantic roles"
     }
 
     $independentTextRoot = New-AgentFixture -Name "independent-text"
@@ -75,7 +76,7 @@ try {
         '只处理给出权威范围的事实问题；范围不足时返回未知，不修改项目。'
         '"""'
     ) -join [Environment]::NewLine) + [Environment]::NewLine)
-    if (@(Get-ValidatedPortableAgentSources -Path $independentTextRoot).Count -ne 4) {
+    if (@(Get-ValidatedPortableAgentSources -Path $independentTextRoot).Count -ne $expectedCount) {
         throw "Portable agent contract still depends on the current evidence prose"
     }
 
@@ -83,7 +84,7 @@ try {
     $futureModel = (Get-Content -LiteralPath (Join-Path $futureModelRoot "evidence.toml") -Raw -Encoding UTF8).Replace('model = "gpt-5.6-luna"', 'model = "gpt-6.0-fast"')
     $futureModel = $futureModel.Replace('model_reasoning_effort = "medium"', 'model_reasoning_effort = "high"')
     Write-FixtureText -Path (Join-Path $futureModelRoot "evidence.toml") -Text $futureModel
-    if (@(Get-ValidatedPortableAgentSources -Path $futureModelRoot).Count -ne 4) {
+    if (@(Get-ValidatedPortableAgentSources -Path $futureModelRoot).Count -ne $expectedCount) {
         throw "Portable agent contract incorrectly couples a semantic role to the current model or effort"
     }
 
@@ -105,7 +106,7 @@ try {
     Assert-Rejected -Label "filename/name identity mismatch" -FixtureRoot $wrongIdentityRoot -ExpectedMessage "*name does not match its file identity*"
 
     $wrongModelRoot = New-AgentFixture -Name "wrong-model"
-    $wrongModel = (Get-Content -LiteralPath (Join-Path $wrongModelRoot "experiment.toml") -Raw -Encoding UTF8).Replace('model = "gpt-5.6-sol"', 'model = "invalid model"')
+    $wrongModel = [regex]::Replace((Get-Content -LiteralPath (Join-Path $wrongModelRoot "experiment.toml") -Raw -Encoding UTF8), '(?m)^model\s*=\s*"[^"\r\n]+"', 'model = "invalid model"')
     Write-FixtureText -Path (Join-Path $wrongModelRoot "experiment.toml") -Text $wrongModel
     Assert-Rejected -Label "unsafe model identifier" -FixtureRoot $wrongModelRoot -ExpectedMessage "*explicit safe model identifier*"
 

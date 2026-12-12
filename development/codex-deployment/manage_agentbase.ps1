@@ -10,10 +10,16 @@ param(
     [string]$OriginalStatePolicy = 'Auto',
     [switch]$PluginDisabled,
     [ValidateSet("DirectCompatibility", "Plugin")]
-    [string]$SkillDeliveryMode = "DirectCompatibility"
+    [string]$SkillDeliveryMode = "DirectCompatibility",
+    [string[]]$ManagedAssetId
 )
 
 $ErrorActionPreference = "Stop"
+$ManagedAssetId = @($ManagedAssetId | Sort-Object -Unique)
+if ($PSBoundParameters.ContainsKey('ManagedAssetId') -and
+    ($Action -notin @('Deploy', 'Status') -or @($ManagedAssetId).Count -eq 0)) {
+    throw 'ManagedAssetId requires a nonempty selection and Action Deploy or Status'
+}
 
 $formatDataPath = Join-Path $PSScriptRoot "manage_agentbase.format.ps1xml"
 Update-FormatData -PrependPath $formatDataPath -ErrorAction Stop
@@ -350,7 +356,8 @@ function Get-LatestDeploymentManifest {
         [string]$DeliveryMode = "DirectCompatibility",
         [bool]$PortableSettingsInstalled = $false,
         [switch]$IgnoreDeploymentScope,
-        [int]$MinimumSchemaVersion = 1
+        [int]$MinimumSchemaVersion = 1,
+        [string[]]$SelectedAssetIds
     )
 
     $backupsRoot = Join-Path $InstallRoot "backups"
@@ -398,6 +405,10 @@ function Get-LatestDeploymentManifest {
         if (-not $IgnoreDeploymentScope -and
             ($manifestMode -ne $DeliveryMode -or [bool]$manifest.portable_settings_installed -ne $PortableSettingsInstalled)) {
             continue
+        }
+        if (-not $IgnoreDeploymentScope) {
+            $manifestIds = if ($manifest.PSObject.Properties.Name -contains 'managed_asset_ids') { @($manifest.managed_asset_ids) } else { @() }
+            if ((@($manifestIds | Sort-Object) -join '|') -cne (@($SelectedAssetIds | Sort-Object) -join '|')) { continue }
         }
         return [pscustomobject]@{
             path = $manifestItem.FullName
@@ -526,7 +537,6 @@ function Test-PortableConfigSource {
         'default_subagent_reasoning_effort = "medium"'
         '[features]'
         'hooks = true'
-        'multi_agent = true'
         'js_repl = false'
         '[desktop]'
         'conversationDetailMode = "STEPS_COMMANDS"'
@@ -655,6 +665,44 @@ function Get-ResolvedHooksText {
         $resolved += [Environment]::NewLine
     }
     return $resolved
+}
+
+function Select-ManagedAssetSource {
+    param([object]$Source, [string[]]$Ids, [object]$PreviousManifest)
+
+    if ($null -eq $Ids -or @($Ids).Count -eq 0) { return $Source }
+    if ($null -eq $PreviousManifest -or
+        [string]$PreviousManifest.managed_asset_lifecycle_sha256 -ne [string]$Source.managed_asset_lifecycle.sha256) {
+        throw 'ManagedAssetId requires an existing deployment with the same managed-asset lifecycle; deploy lifecycle changes separately'
+    }
+    $selectedIds = @($Ids | Sort-Object -Unique)
+    foreach ($id in $selectedIds) {
+        if ([string]::IsNullOrWhiteSpace($id) -or @($Source.targets | Where-Object { $_.lifecycle_id -ceq $id }).Count -ne 1) {
+            throw "ManagedAssetId is not a present path in the selected delivery/settings scope: $id"
+        }
+    }
+    $Source.targets = @($Source.targets | Where-Object { $selectedIds -ccontains $_.lifecycle_id })
+    # Partial deployments cannot introduce retirements or reissue unselected config provenance.
+    $Source.retired_path_targets = @()
+    if ($selectedIds -notcontains 'settings:config') {
+        $Source.retired_config_units = @()
+        $Source.retired_config_diagnostics = @()
+    }
+    $receiptIds = @($selectedIds)
+    if ($selectedIds -contains 'settings:config') {
+        $receiptIds += @($Source.managed_asset_lifecycle_receipt_units | Where-Object { $_.kind -eq 'config_key' } | ForEach-Object { $_.id })
+    }
+    $Source.managed_asset_lifecycle_receipt_units = @(
+        @($PreviousManifest.managed_asset_units | Where-Object { $receiptIds -notcontains $_.id }) +
+        @($Source.managed_asset_lifecycle_receipt_units | Where-Object { $receiptIds -contains $_.id })
+    )
+    $Source.portable_agent_names = @($Source.portable_agent_names | Where-Object { $selectedIds -contains "agent:$_" })
+    $Source.skills_managed = @($Source.targets | Where-Object { $_.lifecycle_id -like 'skill:*' }).Count -gt 0
+    $Source.hooks_managed = $selectedIds -contains 'settings:hooks'
+    $Source.portable_settings_sha256 = if ($selectedIds -contains 'settings:config' -or $selectedIds -contains 'settings:hooks' -or $Source.portable_agent_names.Count -gt 0) {
+        Get-BundleFingerprint -Targets @($Source.targets | Where-Object { $_.lifecycle_id -like 'settings:*' -or $_.lifecycle_id -like 'agent:*' }) -Side source
+    } else { $null }
+    return $Source
 }
 
 function Get-ValidatedSource {
@@ -1063,11 +1111,12 @@ if ($Action -eq "Status") {
         $originalRecovery = Read-OriginalState -Root $CodexRoot
         if ($null -ne $originalRecovery) { $originalRecoveryState = [string]$originalRecovery.state }
     } catch { $originalRecoveryState = 'damaged' }
-    $deployRecord = Get-LatestDeploymentManifest -InstallRoot $CodexRoot -DeliveryMode $SkillDeliveryMode -PortableSettingsInstalled ([bool]$InstallPortableSettings)
+    $deployRecord = Get-LatestDeploymentManifest -InstallRoot $CodexRoot -DeliveryMode $SkillDeliveryMode -PortableSettingsInstalled ([bool]$InstallPortableSettings) -SelectedAssetIds $ManagedAssetId
     $manifest = if ($null -eq $deployRecord) { $null } else { $deployRecord.document }
     $lifecycleDeployRecord = Get-LatestDeploymentManifest -InstallRoot $CodexRoot -IgnoreDeploymentScope -MinimumSchemaVersion 7
     $lifecycleManifest = if ($null -eq $lifecycleDeployRecord) { $null } else { $lifecycleDeployRecord.document }
     $source = Get-ValidatedSource -Root $ProjectRoot -InstallRoot $CodexRoot -IncludePortableSettings ([bool]$InstallPortableSettings) -ValidatePortableSettings ([bool]$InstallPortableSettings) -DeliveryMode $SkillDeliveryMode -PreviousManifest $lifecycleManifest
+    $source = Select-ManagedAssetSource -Source $source -Ids $ManagedAssetId -PreviousManifest $lifecycleManifest
     $srcqRuntime = if (Test-DeploymentSandboxRoot -Root $ProjectRoot -InstallRoot $CodexRoot) {
         [pscustomobject]@{ in_scope = $false; ready = $null; version = $null; binary = $null; integrity = $null; path_entry_count = 0; doctor_ok = $null; scc_doctor_ok = $null; scc_version = $null }
     } else {
@@ -1123,6 +1172,8 @@ if ($Action -eq "Status") {
         codex_root = $CodexRoot
         skill_delivery_mode = $SkillDeliveryMode
         portable_settings_in_scope = [bool]$InstallPortableSettings
+        managed_asset_ids = @($ManagedAssetId | Sort-Object -Unique)
+        deployment_scope = if (@($ManagedAssetId).Count -gt 0) { 'selected_assets' } else { 'full' }
         source_bundle_sha256 = $sourceFingerprint
         installed_bundle_sha256 = $installedFingerprint
         installed_contract_bundle_sha256 = $installedFingerprint
@@ -1187,6 +1238,7 @@ if ($Action -eq "Deploy") {
     $previousLifecycleRecord = Get-LatestDeploymentManifest -InstallRoot $CodexRoot -IgnoreDeploymentScope -MinimumSchemaVersion 7
     $previousLifecycleManifest = if ($null -eq $previousLifecycleRecord) { $null } else { $previousLifecycleRecord.document }
     $source = Get-ValidatedSource -Root $ProjectRoot -InstallRoot $CodexRoot -IncludePortableSettings ([bool]$InstallPortableSettings) -ValidatePortableSettings ([bool]$InstallPortableSettings) -DeliveryMode $SkillDeliveryMode -PreviousManifest $previousLifecycleManifest
+    $source = Select-ManagedAssetSource -Source $source -Ids $ManagedAssetId -PreviousManifest $previousLifecycleManifest
     $retiredConfigBlockingDiagnostics = @($source.retired_config_diagnostics | Where-Object { [string]$_.status -ne 'removable' })
     if ($retiredConfigBlockingDiagnostics.Count -gt 0) {
         $details = @($retiredConfigBlockingDiagnostics | ForEach-Object { "$($_.id):$($_.status)" }) -join ', '
@@ -1253,6 +1305,8 @@ if ($Action -eq "Deploy") {
             codex_root = $CodexRoot
             source_bundle_sha256 = $sourceFingerprint
             skill_delivery_mode = $SkillDeliveryMode
+            managed_asset_ids = @($ManagedAssetId | Sort-Object -Unique)
+            deployment_scope = if (@($ManagedAssetId).Count -gt 0) { 'selected_assets' } else { 'full' }
             skills_installed = [bool]$source.skills_managed
             hooks_installed = [bool]$source.hooks_managed
             portable_settings_sha256 = $source.portable_settings_sha256
@@ -1359,6 +1413,8 @@ if ($Action -eq "Deploy") {
 
     $result = [pscustomobject]@{
         action = "Deploy"
+        managed_asset_ids = @($ManagedAssetId | Sort-Object -Unique)
+        deployment_scope = if (@($ManagedAssetId).Count -gt 0) { 'selected_assets' } else { 'full' }
         codex_root = $CodexRoot
         skill_delivery_mode = $SkillDeliveryMode
         source_bundle_sha256 = $sourceFingerprint
