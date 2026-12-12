@@ -52,7 +52,7 @@ def add_commands(commands) -> None:
         if name == 'submit':
             parser.add_argument('--spec', type=Path, required=True)
             parser.add_argument('--project-root', type=Path, required=True)
-            parser.add_argument('--work-root', type=Path, default=base / 'work')
+            parser.add_argument('--work-root', type=Path)
         if name not in ('init','submit'):
             parser.add_argument('--study', required=name not in ('run','status','resources','watch'))
         if name in ('run', 'resume', 'recover', 'trace'):
@@ -93,7 +93,7 @@ def handle(args) -> dict | None:
         return {'limits': store.initialize(concurrency=args.max_concurrency, model_capacity=args.model_capacity,
                                           max_disk_mb=args.max_disk_mb, min_free_mb=args.min_free_mb)}
     if action == 'submit':
-        return {'study': f's{runtime.submit(store, args.spec, args.project_root, args.work_root)}'}
+        return {'study': f's{runtime.submit(store, args.spec, args.project_root, args.work_root or store.default_work_root())}'}
     if action in ('pause', 'cancel', 'resume'):
         store.control(ident, {'pause':'paused','cancel':'cancelled','resume':'ready'}[action])
     if action in ('run', 'resume'):

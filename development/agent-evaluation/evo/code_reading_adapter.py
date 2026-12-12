@@ -81,6 +81,18 @@ def subject_prompt(item: Mapping[str, Any], binding: Mapping[str, Any]) -> str:
         if answer_format in ('file-notes-v1', 'path-tree-v1') else
         'Optional explanation text belongs in a top-level explanation string.'
     )
+    if 'position_rubric' in item:
+        output_instruction = output_instruction.replace('entity: necessary source facts', 'optional navigation')
+        output_instruction = output_instruction.replace('with its entity and necessary semantics in the adjacent note',
+                                                        'with a brief optional navigation label in note (empty is allowed)')
+        output_instruction = output_instruction.replace('Put each requested definition or call site in its own entry, ',
+                                                        'Use entries for non-overlapping ranges, ')
+        output_instruction = output_instruction.replace('put necessary file-specific semantics below the file',
+                                                        'put optional navigation labels below the file')
+        explanation_instruction = ('Descriptions are optional, brief navigation only; an empty explanation or note is valid. '
+                                   'Return accurate file paths and focused ranges covering the requested code. '
+                                   'Do not duplicate positions already covered by a returned range. '
+                                   'No algorithm explanation or behavioral analysis is required. ')
     return (
         f"{item['prompt'].rstrip()}\n\n"
         f"Read the frozen source snapshot at this absolute path: {target}\n"
@@ -234,8 +246,14 @@ def _tree_locations(tree: str) -> list[dict[str, Any]]:
     return _group_locations(groups)
 
 
-def score_answer(item: Mapping[str, Any], answer_text: str, *, answer_format: str = 'flat-v1') -> dict[str, Any]:
+def score_answer(item: Mapping[str, Any], answer_text: str, *, answer_format: str = 'flat-v1',
+                 snapshot_root: Path | None = None) -> dict[str, Any]:
     validate_answer_format(answer_format)
+    if 'position_rubric' in item:
+        if snapshot_root is None:
+            raise EvoError('range scoring requires the verified frozen workspace')
+        from .location_scoring import score_locations
+        return score_locations(item, answer_text, snapshot_root, answer_format)
     required = set()
     for value in item['required_locations']:
         projected = {key: value[key] for key in ('path', 'line', 'start_line', 'end_line') if key in value}
@@ -283,7 +301,8 @@ def score_answer(item: Mapping[str, Any], answer_text: str, *, answer_format: st
 def grade_attempt(item: Mapping[str, Any], binding: Mapping[str, Any], answer_path: Path) -> dict[str, Any]:
     validate_binding({'code_reading': binding})
     score = score_answer(item, answer_path.read_text(encoding='utf-8'),
-                         answer_format=binding.get('answer_format', 'flat-v1'))
+                         answer_format=binding.get('answer_format', 'flat-v1'),
+                         snapshot_root=Path(binding['snapshot_root']) / binding['workspace'])
     # Detect attempted writes even when the transport sandbox was expected to deny them.
     validate_binding({'code_reading': binding})
     return {'score': score, 'values': {
@@ -292,4 +311,10 @@ def grade_attempt(item: Mapping[str, Any], binding: Mapping[str, Any], answer_pa
         'quality.extra_locations': score['extra_count'],
         'quality.passed': score['passed'],
         'quality.reward': score['reward'],
+        **({'quality.position_score': score['position_score'],
+            'quality.weighted_coverage': score.get('weighted_coverage', 0),
+            'quality.critical_missing': score['critical_missing'],
+            'quality.extra_lines': score.get('extra_lines', 0),
+            'quality.invalid_locations': score.get('invalid_count', 0),
+            'quality.duplicate_lines': score.get('duplicate_lines', 0)} if 'position_rubric' in item else {}),
     }}

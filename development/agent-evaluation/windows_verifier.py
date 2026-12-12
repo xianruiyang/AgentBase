@@ -15,13 +15,16 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from dependency_workspace import (
+    create_workspace, release_workspace, remember_dependencies, reuse_dependencies,
+)
+
 from evaluation_core import (
     EvaluationError,
     apply_git_patch,
     apply_windows_adapter_baseline,
     bounded_text,
     canonical_bytes,
-    create_workspace,
     dependency_runtime_projection,
     elapsed_seconds,
     git_output,
@@ -366,6 +369,13 @@ def prepare_dependencies(
     artifact_root: Path,
     network_environment: Mapping[str, str],
 ) -> tuple[dict[str, Any], dict[str, str]]:
+    def identify() -> tuple[dict[str, Any], dict[str, str]]:
+        values = resolve_task_tools(task, workspace)
+        return dependency_identity(task, workspace, values), values
+
+    reused = reuse_dependencies(task, workspace, artifact_root, identify)
+    if reused is not None:
+        return reused
     logs = artifact_root.resolve() / "setup-logs"
     logs.mkdir(parents=True, exist_ok=True)
     if task["toolchain"]["kind"] == "python":
@@ -409,18 +419,30 @@ def prepare_dependencies(
             check=True,
         )
     for index, command in enumerate(task["setup"]):
+        environment = _command_environment(
+            {**network_environment, **task_environment}, command
+        )
+        if task["toolchain"]["kind"] == "node":
+            for name, value in {"npm_config_audit": "false", "npm_config_fund": "false",
+                                "npm_config_prefer_offline": "true"}.items():
+                if not any(key.lower() == name for key in environment):
+                    environment[name] = value
+        write_json_atomic(artifact_root / "setup-progress.json", {
+            "stage": "installing", "command_index": index,
+            "command_count": len(task["setup"]), "started_at": utc_now(),
+        })
         _run_logged(
             _expanded_argv(command, values),
             workspace=workspace,
-            environment=_command_environment(
-                {**network_environment, **task_environment}, command
-            ),
+            environment=environment,
             timeout=int(command["timeout_seconds"]),
             log_path=logs / f"{index:02d}.log",
             check=True,
         )
     _restore_setup_baseline(task, workspace)
     identity = dependency_identity(task, workspace, values)
+    remember_dependencies(workspace, artifact_root, identity)
+    write_json_atomic(artifact_root / "setup-progress.json", {"stage": "completed", "reused": False})
     return identity, values
 
 
@@ -507,6 +529,17 @@ def dependency_identity(
                 }
             return value
 
+        # npm ls can omit resolved after a tool creates a cache under node_modules.
+        # The separately fingerprinted install lock still records the origin.
+        lock_path = workspace / "node_modules" / ".package-lock.json"
+        if package_manager == "npm" and lock_path.is_file() and isinstance(inventory_document, dict):
+            packages = read_json(lock_path).get("packages", {})
+            for name, entry in inventory_document.get("dependencies", {}).items():
+                locked = packages.get(f"node_modules/{name}")
+                if (isinstance(entry, dict) and isinstance(locked, dict)
+                        and entry.get("version") and entry["version"] == locked.get("version")
+                        and locked.get("resolved")):
+                    entry.setdefault("resolved", locked["resolved"])
         inventory = canonical_bytes(normalize_inventory_value(inventory_document))
     identity_tool_names = (
         ["python"]
@@ -1003,6 +1036,7 @@ def verify_patch(
         corpus,
         task_id,
         f"{run_name}/verifier-{patch_kind}",
+        reuse=not retain_workspace,
     )
     started = time.monotonic()
     result: dict[str, Any]
@@ -1121,7 +1155,8 @@ def verify_patch(
         if not retain_workspace and workspace.exists():
             try:
                 resolved = require_within(work_root.resolve(), workspace)
-                remove_managed_tree(work_root, resolved)
+                if not release_workspace(work_root, resolved, owner=f"{run_name}/verifier-{patch_kind}"):
+                    remove_managed_tree(work_root, resolved)
             except Exception:
                 if not active_exception:
                     raise

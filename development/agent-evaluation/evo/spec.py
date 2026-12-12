@@ -90,6 +90,8 @@ def load_spec(path: Path) -> dict[str, Any]:
     spec = resolve_catalog(spec, path)
     from .code_reading_catalog import resolve_catalog as resolve_code_reading_catalog
     spec = resolve_code_reading_catalog(spec, path)
+    from .mixed_evidence_catalog import resolve_catalog as resolve_mixed_evidence_catalog
+    spec = resolve_mixed_evidence_catalog(spec, path)
     validate_spec(spec)
     return spec
 

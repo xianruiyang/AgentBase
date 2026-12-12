@@ -1019,6 +1019,7 @@ def framework_identity(project_root: Path) -> dict[str, Any]:
             "development/agent-evaluation/api_pricing_snapshot.json",
             "development/agent-evaluation/codex-eval-overlay.toml",
             "development/agent-evaluation/evaluation_core.py",
+            "development/agent-evaluation/dependency_workspace.py",
             "development/agent-evaluation/invoke_candidate.ps1",
             "development/agent-evaluation/vendor",
             "development/agent-evaluation/windows_verifier.py",

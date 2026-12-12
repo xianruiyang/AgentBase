@@ -35,6 +35,14 @@ class Store:
         self.root = root.resolve()
         self.path = self.root / 'evo.sqlite3'
 
+    def default_work_root(self) -> Path:
+        """Keep slots and their skill references local to one scheduler."""
+        import os
+        base = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'AgentBase' / 'evo'
+        if self.root == (base / 'state').resolve():
+            return base / 'work'
+        return self.root.with_name(self.root.name + '-work')
+
     @contextmanager
     def connect(self, write: bool = False) -> Iterator[sqlite3.Connection]:
         if not self.path.is_file():

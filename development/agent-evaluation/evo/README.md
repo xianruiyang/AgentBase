@@ -45,7 +45,7 @@ python.exe development/agent-evaluation/agent_eval.py evo score --spec developme
 
 ## 使用本地独立代码阅读题组
 
-`code-reading-import` 读取 `agentbase.code-reading-source/v1` 题目真源与已经准备好的独立工程副本，生成 `agentbase-evo-code-reading-catalog/v1` 目录。它不复制活跃项目、不排队、不调用模型，也不安装工程依赖。
+`code-reading-import` 读取代码查找题目真源与已经准备好的独立工程副本，生成冻结目录。新题采用 source/catalog 的 `v2` 位置覆盖合同；旧 `v1` 仍可读取并沿用原评分。导入不复制活跃项目、不排队、不调用模型，也不安装工程依赖。
 
 ```powershell
 python.exe development/agent-evaluation/agent_eval.py evo code-reading-import --source C:/local/reading/questions.json --snapshot-root C:/local/reading/workspaces --output C:/local/reading/catalog.json
@@ -53,7 +53,26 @@ python.exe development/agent-evaluation/agent_eval.py evo validate --spec C:/loc
 python.exe development/agent-evaluation/agent_eval.py evo plan --spec C:/local/reading/research.json
 ```
 
-题目真源的顶层为 `schema/id/version/items/groups`。每个 item 包含 `id/family/workspace/prompt/answer_max_lines/required_locations`，可选 `supporting` 保存人工复核依据；`workspace` 相对 `snapshot-root`，不保存活跃项目的绝对路径。`required_locations` 支持仅 `path`、`path+line` 或 `path+start_line+end_line`，行号为 1-based、范围包含首尾；可选 `label` 只用于区分答案项。分组只有 `id/items`，激活、模型、协作容量、组件、观察指标和预算由独立研究配置持有。
+题目真源的顶层为 `schema/id/version/items/groups`。source `agentbase.code-reading-source/v2` 的每个 item 包含 `id/family/workspace/prompt/answer_max_lines/position_rubric`，可选 `supporting` 保存参考范围的人工复核依据；`workspace` 相对 `snapshot-root`，不保存活跃项目的绝对路径。分组只有 `id/items`，激活、模型、协作容量、组件、观察指标和预算由独立研究配置持有。
+
+题目要求定位实体、来源、定义或调用范围，不要求 evidence 独立解释算法、推导行为或裁决实现正确性。短说明仅辅助导航，可以省略；确需分析能力的题另属分析任务，不能混入定位成绩。参考范围先按冻结源码人工核定，不能按某次模型的输出倒推答案。
+
+`position_rubric` 使用 `agentbase.code-location-rubric/v1`：`units` 的每项包含唯一 `id`、正数 `weight`、布尔 `critical` 和 `alternatives`。一个 alternative 有非空 `core` 必要范围及可空 `context` 允许上下文；范围均为 `{path}`、`{path,line}` 或 `{path,start_line,end_line}`，行号从 1 开始且包含首尾。不包含 label 或解释答案。一个单元有多个合法实现位置时使用 alternatives；不得重复建单元使同一事实额外加权。仅要求发现文件时 core 才用无行号的 path。
+
+定位题通常评判一组合理范围，而不是唯一的起止行。题目作者按冻结源码划定 `core` 的最小必要内容和 `context` 的允许外边界；返回范围覆盖全部 core、且没有越出允许范围时，不因起止行不同扣分。用于导航阅读的函数定义，core 保留声明、实际语句及必要内部结构；经逐项确认不影响身份或内容的纯末尾闭合行、相邻注释或声明可放入 context。省略这些边界仍可覆盖通过，遗漏 return、其他实际代码或内部控制流结构仍按缺失扣分。需要可编译代码摘录等严格边界的任务，应把相应闭合内容保留在 core。
+
+合理边界在题目真源中维护并随目录版本冻结，不能按某次回答调整，也不采用统一的正负行数容差、全局忽略括号或模型现场猜测。程序仍按 core/context 自动评分；这里只改变 oracle 的语义划分，不改写受测回答。评分口径变化后通过离线入口统一重评比较样本，保留原作答与原始分数；题面与工程未变的样本可继续用于新评分，不计为新增模型运行。
+
+```json
+{"schema":"agentbase.code-location-rubric/v1","units":[
+  {"id":"handler","weight":2,"critical":true,"alternatives":[
+    {"core":[{"path":"src/example.py","start_line":4,"end_line":8}],
+     "context":[{"path":"src/example.py","start_line":3,"end_line":9}]}
+  ]}
+]}
+```
+
+rubric 是题目作者维护的评分真源，目录导入器检查结构、路径、行界与非空证据，grader 消费它计算派生分数；它及 supporting 不传给受测模型。目录 `agentbase-evo-code-reading-catalog/v2`、评分结果和模型摘要均可由题目、冻结源码与原始回答重建，不反写题目或回答。
 
 目录按每个工程冻结完整文件清单与内容指纹，同一工程供多题复用。修改题目在原 source 完成，修改工程形成新副本版本，再导入新目录；导入拒绝覆盖旧目录文件。真实题目、人工依据、工程与研究配置放在本地忽略目录，题面和答案不放入模型搜索的工程树。保留正常源码与工程上下文，排除构建缓存、宿主状态及历史题目/答案/评测材料；不能只挑出答案文件伪装成原工程搜索范围。
 
@@ -61,11 +80,11 @@ python.exe development/agent-evaluation/agent_eval.py evo plan --spec C:/local/r
 
 模型在 Evo 独占槽位中运行，读取指定的冻结工程；快照根的规则文件作为题目数据，不由组合投影加载为运行配置。源工程不按每个作业复制，执行前后校验完整输入身份。该合同不声称对同一 Windows 用户下全部文件实施操作系统级隐藏；题目不得通过可见工程暴露答案，源码写入或身份漂移使结果无效，不能解释为模型零分。
 
-作答协议为一个 JSON 对象：`locations` 保存定位项，语义说明可放顶层 `explanation` 字符串。定位必须相对题目工程根，不能把 Evo 槽位当成相对基准。自动评分 `agentbase.evo-code-reading-score/v2` 按题目要求的粒度计数：一个文件只要求路径时，回答附带行号或范围仍按该文件去重计分，附带行号的正确性不由文件级评分证明；该文件存在任何精确行或范围要求时，仍逐项精确匹配，不用同文件、附近行或包含范围代替所问位置。
+作答协议为一个 JSON 对象：`locations` 保存定位项，可选简短导航放顶层 `explanation` 字符串。定位必须相对题目工程根，不能把 Evo 槽位当成相对基准。v2 题的自动评分 `agentbase.evo-code-reading-score/v3` 使用实际范围覆盖；同一文件的区间合并后覆盖计分，已经包含的内部调用无需重复列出。只给文件路径不能证明精确范围，文件发现题除外。空白行不参与覆盖或超范围扣分，路径按 Windows 文件身份归一化，越界和不存在的文件是无效位置。
 
-默认格式为 `flat-v1`。研究可显式选择 `runtime.code_reading.answer_format="file-groups-v1"`，输出 `{"files":[{"path":"src/example.py","at":["file","2","4-8"]}],"explanation":"..."}`：同文件共享完整相对路径，`at` 的字符串分别表示仅文件、单行、包含首尾的范围；每组至少一个位置。格式由运行配置维护并随作业冻结，不进入题目、oracle 或角色提示。adapter 按所选格式生成提示/schema，并将原始回答严格解码为同一定位元组评分；不修正文件归属、行号或倒置范围，也不减少解释要求。恢复沿用冻结格式，旧作业不会自动接受新格式。格式转换只证明表示等价，模型回答质量与 Token 收益仍须实测。
+默认格式为 `flat-v1`。研究可显式选择 `runtime.code_reading.answer_format="file-groups-v1"`，输出 `{"files":[{"path":"src/example.py","at":["file","2","4-8"]}],"explanation":""}`：同文件共享完整相对路径，`at` 的字符串分别表示仅文件、单行、包含首尾的范围；每组至少一个位置。格式由运行配置维护并随作业冻结，不进入题目、oracle 或角色提示。adapter 按所选格式生成提示/schema，并将原始回答严格解码后评分；不修正文件归属、行号或倒置范围。恢复沿用冻结格式，旧作业不会自动接受新格式。格式转换只证明表示等价，模型回答质量与 Token 收益仍须实测。
 
-需要位置与简述相邻时，可选择 `file-notes-v1`：每个文件的 `at` 数组替换为 `entries:[{"at":"4-8","note":"实体及必要事实"}]`；顶层 `explanation` 保留共享范围或不确定项。每条 note 属于同条位置，仍由人工评审其准确性和覆盖；位置评分不从 note 抽取漏填的位置。两种文件分组格式的生成 schema 均限制 `at` 为 `file`、正整数或范围字符串，不能放文件路径；范围顺序仍由 grader 检查。
+需要位置与简述相邻时，可选择 `file-notes-v1`：每个文件的 `at` 数组替换为 `entries:[{"at":"4-8","note":"可选导航"}]`；顶层 `explanation` 保留共享范围或不确定项。note 可以为空，其准确性由人工评审；位置评分不从 note 抽取漏填的位置。两种文件分组格式的生成 schema 均限制 `at` 为 `file`、正整数或范围字符串，不能放文件路径；范围顺序仍由 grader 检查。
 
 `path-tree-v1` 以目录树共享前缀，文件叶节点列位置，必要简述放在叶下。CLI 的 JSON 包装为 `{"tree":"...","explanation":"共享范围或不确定项"}`；tree 解码后例如：
 
@@ -80,13 +99,43 @@ tests/c.py  file
 
 每层缩进两个空格，目录行以 `/` 结尾，可将目录链合并为一行。不适合树形合并的文件可直接以完整快照相对路径作顶层叶，与目录树混排，下一层放简述。文件路径与位置之间两个空格，位置以逗号分隔，语义同前述 `at`；可选描述在文件下一级，以 `> ` 开头。路径使用相对 `/` 分隔符，每个文件只建一个叶节点。decoder 拒绝绝对/逃逸路径、反斜杠、跳层、tab、空行/尾空白、空目录、文件与目录身份冲突、重复文件和非法坐标；不推断缺失层级或修正行号。描述不新增定位项，正确性与覆盖仍由人工检查。schema 约束 JSON 字段类型，树内语法由 grader 独立验证；格式错误不代表搜索结果全错。原始 tree 是模型生成与人工读取的真源，定位元组只是可由它重建的机器评分视图，不反写 tree。这些可选格式共用冻结与恢复链，默认格式不因某次研究改变。
 
-说明的位置由所选格式统一投影：`flat-v1`/`file-groups-v1` 使用顶层 `explanation`；`file-notes-v1`/`path-tree-v1` 将题目要求的文件相关说明放在相邻描述中，顶层只留共享范围或不确定项。题目中的说明要求不会因此省略，也不需要在两个位置重复；公共提示尾部不得覆盖该格式分工。
+说明的位置由所选格式统一投影：`flat-v1`/`file-groups-v1` 使用顶层 `explanation`；`file-notes-v1`/`path-tree-v1` 将可选文件导航放在相邻描述中，顶层只留共享范围或不确定项。v2 题不强制分析；旧 v1 题仍保持其冻结的说明要求，不以新协议追溯宣称旧运行使用了新题面。
 
-重复相同位置去重；未匹配位置每处扣一个定位项，`reward=max(0,命中项数-未匹配项数)/必需项数`，完整定位通过要求全部命中且无未匹配项。未匹配可能是错误，也可能是辅助来源或冗余表达；原始输出保留，不能仅据计数裁决语义错误。格式失败保留错误诊断及已消耗用量。解释的准确性、必要覆盖与精炼程度由人工评审单独判定；自动通过不证明完整回答质量。既有 v1 收据不覆盖；重评已有作答需保存独立的带来源派生结果。历史自由文本协议与本结构化协议分别记录，不能混合成绩。
+v2 位置分为 `max(0,100−缺失罚分−多余罚分−无效/重复罚分)`；完全没有命中或传输格式失败为 0。每单元选择覆盖率最高的 alternative，再以已返回的允许上下文交集和声明顺序确定平局。必要行与文件身份按权重计算覆盖率 R，缺失罚分为 `70×(1−R)`；多余罚分为 `20×min(1,允许范围外非空行数/必要证据并集大小)`；无效/重复罚分为 `10×min(1,无效位置数/提交位置数+重复覆盖量/提交覆盖量)`，空分母按 1 处理。无行号的文件身份按一个单位计数。允许上下文不扣分，重复范围不增加覆盖且会扣分。
+
+`passed` 表示所有单元完整覆盖且无无效位置；它不表示无冗余或说明正确，精度另看 `position_score`、多余与重复量。`critical_missing` 单独报告关键缺失，不能由高平均分或分析加分抵消。机器结果含逐单元覆盖、扣分分解及无效位置原因；默认模型视图只显示分数、缺失单元和计数，详细结果用 `--output` 保存或 `--view machine` 读取。可选分析通过现有 review/自定义评分链单列主观分，不写为位置事实：空说明为 0，正确且有用可加分，错误应扣分；其权重由研究配置决定，不自动改变位置通过结论。
+
+旧 source/catalog v1 保留 `required_locations` 与原精确匹配评分 v2：`reward=max(0,命中项数−未匹配项数)/必需项数`，重复相同位置去重，全部命中且无额外项才通过。既有目录、作答与收据不覆盖；新旧题面和评分版本不可混合比较。发现未登记但正确的替代范围时，先按源码审查并更新题目版本，再统一离线重评相关答案，不只修正某个候选的成绩。
+
+离线重评入口如下，只读校验冻结工程并消费已有答案，不启动模型；输出必须位于快照之外且不能覆盖输入。改题后重评旧答案仅证明新评分口径下的位置表现，不证明旧模型执行过新题面。
+
+```powershell
+python.exe development/agent-evaluation/agent_eval.py evo code-reading-score --catalog C:/local/reading/catalog.json --snapshot-root C:/local/reading/workspaces --item find-handler --answer C:/local/results/answer.json --output C:/local/results/location-score.json
+```
 
 Codex 执行此题型时，`code_reading_adapter.answer_schema` 将所选格式投影为 attempt 内 `candidate-output-schema.json`，由 `codex_adapter` 经共享 launcher 的 `--output-schema` 交给 CLI。该派生物只包含位置容器与解释字符串，不包含答案、路径枚举或参考语义；CLI 严格结构要求解释字段存在，无需说明时使用空字符串。launcher 收据保存 schema 路径与执行前指纹，随 attempt 留存，按相同框架版本可重建；模型不维护该文件。离线 grader 仍独立校验原始回答，不自动补括号、抽取片段或修写失败作答。SWE 和其他未选择答案 schema 的执行保持原输出方式。
 
 结果复用 Evo 原有用量、公开轨迹、队列、恢复和自定义计算链，记录定位命中/分母、额外位置、通过情况与 reward。修改评分配置只重算已有事实，不重新调用模型。恢复只处理已经存在的作答及评分；没有可恢复作答时保留不确定状态，不自动补跑。
+
+## 使用本地混合只读取证题组
+
+`mixed-evidence-import` 将本地题目与项目内自包含的 CLI、HTTP、网页、知识库和日志资料冻结为独立 catalog；不调用模型、不排队、不安装软件。题干和答案仍只放本地忽略目录，Git 只维护通用协议、runner、评分器及合成框架测试。
+
+```powershell
+python.exe development/agent-evaluation/agent_eval.py evo mixed-evidence-import --source <本地题目.json> --asset-root <项目内资料根> --project-root (Get-Location).Path --output <新目录.json>
+python.exe development/agent-evaluation/agent_eval.py evo mixed-evidence-oracle --catalog <目录.json> --asset-root <资料根> --item <题目ID> --work-root <独立临时工作目录>
+python.exe development/agent-evaluation/agent_eval.py evo mixed-evidence-score --catalog <目录.json> --asset-root <资料根> --item <题目ID> --answer <原始回答.json> --attempt-root <当次收据目录>
+```
+
+题目 source `agentbase.mixed-evidence-source/v1` 的顶层为 `schema/id/version/items/groups`。item 只含 `id/family/environment/prompt/rubric`，可附 `supporting`；模型、组件、档位、并发、预算和激活分组由研究规格选择。catalog `agentbase-evo-mixed-evidence-catalog/v1` 增加来源与环境身份，可由题目真源和固定资料重建。研究通过 `evaluations.catalog={source,sha256}` 引用目录，`runtime.mixed_evidence={asset_root}` 选择项目内冻结资料；只能使用 Codex adapter，不能与 SWE/代码阅读运行绑定混用。
+
+rubric 的 `units` 各含唯一 `id`，可选 `critical`；每项以 `alternatives[{kind,source,locator,context?}]` 定义可替代的有效证据，或以 `unconfirmed{source,status}` 定义明确缺口。kind 为 `file/url/command/kb`；文件 locator 是包含首尾的行号或区间，网页/help/KB 是章节 ID，JSON 是字段路径。help 允许原文的方括号章节名；KB 允许 `sections.` 前缀；JSON 支持点分路径、JSON Pointer 和可选的 `$` 根前缀。非成功 HTTP 响应中实际存在的 JSON 错误字段也可定位，不因此取得缺失的业务数据。`context` 指定允许的额外上下文，默认只允许目标位置。文件按非空行覆盖，其他来源按章节或叶字段覆盖；缺失、多余、无效与重复分别计量。`position_score` 采用缺失 70%、多余 20%、无效/重复 10% 的扣分权重；完整位置和必要只读观察满足时才记 passed，额外上下文仍扣位置分。可选 `observations[{path,minimum}]` 核对实际 GET 请求；`handoff:true` 要求公开轨迹中的真实父子关系、两次子代理最终交付、完成间的同子代理 followup 及之后的父代理活动。完成事件兼容 `final`/`final_answer`；followup 无 outcome 字段时仍须由同子代理后续完成及事件顺序证明实际续派，显式失败不通过。轨迹缺失保留未知，不计为零或通过。
+
+模型只取得题干、本次入口与统一回答 schema：`evidence[{kind,source,locator,note}]`、`unconfirmed[{source,status,note}]` 和顶层 `note`。note 可空，只作短导航；它不要求分析，非空描述须另行人工复核，自动位置分不证明文字事实正确。参考答案、rubric 和 backing manifest 不投影到模型工作区。
+
+`mixed_evidence_fixture.py` 定义 `agentbase.evidence-fixture/v1` 的只读数据与查询接口：`public/` 保存文件资料，manifest 提供 CLI help、HTTP routes、登记 KB 来源及公开入口；每次 attempt 使用独占 loopback 服务、生成两个只读命令包装器并在固定资料上执行 SQLite FTS5 检索。题目作者维护唯一原始资料；输入直接复用，不复制外部工程，不提供生产 kbCli 或开放互联网的兼容承诺。
+
+adapter 管理自己创建的服务、入口、请求 JSONL 和回收收据；正常、失败、取消均回收，服务同时观察其 Windows 父进程，避免控制器结束后遗留运行。回答、公开轨迹、请求与原绑定由 attempt owner 保存；score/recover 只读这些原结果并重建评分，不重启模型。资料身份改变需新建目录/研究，不反写旧结果。`oracle` 显式复核单题参考定位、索引可检索性、只读请求和全/空答案区分，不制造 native handoff，也不作为部署或其他任务的门禁。用量、时长与多代理审计继续复用既有 owner。
 
 ## 使用本地 Windows SWE 题组
 
@@ -122,11 +171,13 @@ python.exe development/agent-evaluation/agent_eval.py evo validate --spec C:/loc
 
 这是已有研究规格的字段片段；组合 ID、组 ID、模型与容量应按该次评测选择，示例数值不是所有题目的资源保证。省略 `selection.groups` 时目录没有默认激活组。`load_spec` 只读展开题目绑定，submit 再冻结完整执行身份；目录或 corpus 变化需显式更新绑定并新建研究，旧作业不追随变化。inline `items/groups` 与目录引用不能同时作为题组真源。
 
-只有随后显式 `run` 才执行题目。SWE 扩展仍使用 Codex 组合投影、用量与公开轨迹 owner，复用原 SWE 固定来源、qualification、补丁限制与独立 Verifier；`quality.reward` 来自原固定 grader。已有源码和资格从 SWE state 复用；缺少当前资格会报前置条件，不自动执行 `prepare/oracle`。SWE state/work 与 Evo project/state/work、安装根互相分离。`work_reservation_mb` 计入每个作业的磁盘预留；工作目录仍按原 SWE owner 创建 candidate/Verifier，依赖准备和 clone 不承诺跨题复用。
+只有随后显式 `run` 才执行题目。SWE 扩展仍使用 Codex 组合投影、用量与公开轨迹 owner，复用原 SWE 固定来源、qualification、补丁限制与独立 Verifier；`quality.reward` 来自原固定 grader。已有源码和资格从 SWE state 复用；缺少当前资格会报前置条件，不自动执行 `prepare/oracle`。SWE state/work 与 Evo project/state/work、安装根互相分离。`work_reservation_mb` 计入每个作业的磁盘预留；candidate/Verifier 按[原 SWE 依赖环境合同](../README.md#依赖环境复用)独占租用工作区，未变输入复用 checkout 与已安装依赖，不按模型或组件组合重复安装。依赖池计入 SWE work root 占用，不属于下述 Codex runtime cache。
 
 SWE 的题面、允许补丁路径、公开检查和 grader 由原题目合同提供；不能用通用 `runtime.files/verifier/answer_contains` 替换，额外行为配置通过所选组件维护。模型完成后的恢复只处理已有 patch 与 Verifier 阶段，不重新调用模型。题目执行的中间状态与收据归当前 Evo attempt，历史 SWE 结果和资格不被覆盖；公开事实继续由 Evo `results/trace` 读取，分数可离线重算。实际运行兼容性须由后续明确授权的题目运行证明，静态导入和合成检查不作此保证。
 
 ## 本地队列
+
+默认状态根沿用系统的 Evo 工作目录。使用自定义状态根提交研究或启动优化时，默认工作目录为其同级的 `<状态目录名>-work`，也可显式指定独占的 `--work-root`。历史研究沿用已登记路径。
 
 `init` 建立共享状态根的本机上限；`submit` 只冻结和排队；`run` 才执行作业。单研究 `budget.concurrency` 不得突破共享上限。`runtime.max_agents` 预留主代理与后代总容量，必须与选中 Codex 设置兼容，不能静默降低受测配置满足限额。
 
@@ -142,6 +193,29 @@ python.exe development/agent-evaluation/agent_eval.py evo results --state-root $
 ```
 
 研究可选择 `command` 或 `codex` runtime。前者使用显式 `argv` 并返回结构化事实；后者要求显式 `model`、`reasoning_effort` 与 prompt，仅作用于该评测进程，不操作当前对话设置。`runtime.files` 按 `{source,target}` 投影选定输入；运行前重新核对冻结来源。`evaluate` 是同一 submit/run/results 链的便捷入口，不另建执行器。
+
+### 固定输入复测与集中汇总
+
+已有研究再次采样时，使用研究和作业短编号，不重新复制题库、组件或工程，不逐轮编写准备、哈希对比和汇总脚本：
+
+```powershell
+# 示例编号来自前次 submit/status；replicate 显式选择比来源作业更大的样本编号。
+python.exe development/agent-evaluation/agent_eval.py evo prepare-repeat --state-root $EvoState --study s1 --job j1 --replicate 2
+# 仅在需要排队时加 --enqueue；随后显式 run 才执行模型。
+python.exe development/agent-evaluation/agent_eval.py evo prepare-repeat --state-root $EvoState --study s1 --job j1 --replicate 2 --enqueue
+# 将编号替换为入口实际返回的研究编号。
+python.exe development/agent-evaluation/agent_eval.py evo summary --state-root $EvoState --study s2
+```
+
+`prepare-repeat` 默认只核查并预览，不排队、不启动模型。它消费 SQLite 中的冻结 spec 和指定作业 plan，由原 owner 核对组件内容、执行 recipe、题目绑定及 Codex 来源收据记录的实际 CLI。哈希计算、比较和完整清单留在程序及机器存储中；模型只读匹配结果、变更组件名、短编号和必要恢复信息。CLI 漂移或来源变化拒绝冻结复测，按新输入另行 submit；不会自动安装、升级或重新生成旧输入。
+
+`--enqueue` 只准备指定作业的一个 replicate，不补跑 `1..N` 的旧作业。来源 spec 保留基线合同，实际单样本选择、`repeat_source` 与 CLI 约束在新作业 plan 中维护；排队沿用 Store 的预算和状态合同。相同执行身份已有样本时直接返回其短编号，包括排队、失败或未结算样本，不把重发准备指令当成再次付费授权。指定的样本编号不会自动递增；需要另一次采样时显式选择新编号。执行前再次核对 CLI，准备通过不保证之后环境不会变化，也不证明题目语义已通过。
+
+`summary` 只消费已有收据，集中返回逐题自动质量字段、原执行与新增消耗的区别、六类 Token、请求数、各代理/模型用量及 API 等价成本、受测时长和运行器生命周期、最终输出 Token 与证据位置。自动定位通过不替代语义评审。研究自定义评分复用 `results` 所属的事实、人工/模型评分和公式 owner，不触发新评分模型；`--job` 只筛选执行明细，`study_scores` 始终明确对应整个研究。模型视图按预算保留评分项并列出省略数量，完整指标可用 `results` 或 `--output` 读取。
+
+工具调用和已执行命令分别统计，不能直接相加。公开工具信封的明确失败单独列出源行，覆盖进程尚未创建就失败的情况；外层 Script completed 不证明内部命令全部成功。缺失、未知返回类型和不完整轨迹保持可见，不能据“命令退出码都为 0”宣称所有工具无异常。最终输出 Token 在本机已有 `tiktoken` 时用 `o200k_base` 计算，否则返回未知，不自行安装依赖。
+
+汇总是可重建派生视图：收据、原生会话和用量 owner 仍是真源，模型不修改它们。旧 trace 缺少工具返回状态时，通过现有会话审计 owner 重建 attempt 内的 `codex-trace.json`，随后复用；原始收据保持不变。完整结果用 `--output <本地文件>` 留机器侧，默认 `--view model` 输出有界摘要，非必要不让模型展开机器 JSON、哈希或 UUID。准备与汇总分别记录自身耗时；它们不包含主代理派发、阅读与回复时间，不能当作整个对话的端到端耗时。
 
 ### 七类组件投影
 
@@ -161,9 +235,11 @@ hook、MCP、工具选择带 `component.json` 的源码或已准备产物目录�
 
 槽位复用时，普通变更保存在原作业的 `workspace-diff`，同卷直接移动，跨卷复制成功后移除源文件；仍用于验证 skill 引用的投影清单保留原位并归档。原作业收据、变更证据与冻结来源支持恢复，未变输入和共享 skill 继续复用。归档容量由状态根总磁盘预算与卷空闲空间管理，不另以固定单批大小拒绝正常构建产物；归档证据仍留机器侧，模型按需读取位置和摘要。
 
-`runtime.max_agents` 包含 root。为 1 时同时设置 `agents.enabled=false` 与 `features.multi_agent=false`，并拒绝选入自定义 agent profile，确保本次进程不暴露子代理工具；大于 1 时启用 agents 并用后代容量配合队列总预留。所选 Codex 设置中的 `agents.enabled`、旧 feature 开关或容量与该限制冲突时拒绝投影，不能靠覆盖次序改变受测组合。配置文件存在只能证明投影，实际加载由本机真实场景的命令、MCP 结果、hook 产物和子代理事件证明。
+`runtime.max_agents` 包含 root。为 1 时设置 `agents.enabled=false`，拒绝选入自定义 agent profile 或显式启用 `features.multi_agent_v2`；大于 1 时启用 agents 并用后代容量配合队列总预留。所选 Codex 设置中的 `agents.enabled` 或容量与该限制冲突时拒绝投影，不能靠覆盖次序改变受测组合。配置文件存在只能证明投影，实际加载由本机真实场景的命令、MCP 结果、hook 产物和子代理事件证明。
 
 `status/watch` 不启动模型，关闭监控不取消作业。`pause` 停止新派发；`cancel` 只取消本次拥有的工作。`recover` 以已持久化的执行证据对账，已完成 subject 不重跑；新 attempt 按 `codex-runtime-home.json` 中的固定相对目录恢复原生会话与用量，旧收据仍按既有安装根解释，结果不明保持未结算。若 completed 或 awaiting-human 作业已有最终收据但用量未结算，恢复只从绑定同一执行身份的 `codex-result.json` 用量 owner 补齐原生用量并更新数据库总量；最终 subject `receipt.json`、质量、Verifier 结果保持不变，facts 读取时明确投影当前完整用量和逐代理事实。认证链接在恢复时也会清理，原生刷新若在 runtime home 内替换认证文件只作为临时状态保留到清理，不反写安装根。人工待评释放执行资源，必要证据与评分归档继续保留。预算预留控制作业级派发，不承诺对模型内部每个请求实施 Token 硬限。
+
+失败进程缺少 exec 最终用量时，`recover` 可从同一 attempt 已终止的原生会话恢复完整用量，标记 `root_usage_source`；已观察到的 exec 数值仍须一致，子代理缺失或生命周期未结束仍保留未知。仅刷新可重建的用量 owner 与队列结算，失败状态、原始 exec 字段和日志保留，不运行模型或 Verifier，不产生质量通过结论。
 
 若槽位复用在模型启动前失败，且状态已明确记录 `usage=0`、`usage_complete=true`，先用 `recover --confirm-not-invoked <job> --evidence '<直接证据>'` 固化人工核对，再用 `recover --retry-not-invoked <job> --evidence '<重试依据>'` 排回原研究。重试入口会在需要时从同一槽位已归档的 `workspace-diff` 候选中恢复与当前引用身份一致的投影清单，但仅在最终收据、工作区身份、skill-cache 登记、真实 junction 目标和内容全部一致时恢复；未知链接、不一致或多个不同身份的匹配候选仍拒绝。多个失败题逐题完成这两步，最后再执行一次 `run`。
 
@@ -181,7 +257,7 @@ Skill 的运行文件范围继承 `development/common/payload_contract.ps1`，�
 
 共享 payload 通过 Windows ACL 阻止当前用户的普通写入、新增、删除和改名，同时允许读取；缓存 owner 保留原权限及当前用户可执行的维护恢复方式。该保护不承诺抵御同一账户主动修改权限；共享目标内容或绑定不符时结果无效，不能当作任务零分。脚本应把运行产物写到自己的工作区，不写回固定 skill 内容。
 
-链接位置、固定目标和内容身份由投影清单维护；来源、缓存和清单不形成双向同步。槽位重置只解除受管链接，不沿链接复制证据或删除共享内容；未知链接仍报错。共享文件在受管磁盘统计中只计算一次，不按工作区数量重复累计。已有复制式投影由同一装配入口迁移，清理共享版本必须确认使用关系并通过缓存 owner 恢复权限。
+链接位置、固定目标和内容身份由投影清单维护；来源、缓存和清单不形成双向同步。槽位重置只解除受管链接，不沿链接复制证据或删除共享内容；未知链接仍报错，异常列出额外与缺失名称。全局磁盘检查、槽位准备和 Codex 投影更替共用状态根的生命周期锁，避免校验其他槽位的中间状态；模型调用在锁外并行。共享文件在受管磁盘统计中只计算一次，不按工作区数量重复累计。已有复制式投影由同一装配入口迁移，清理共享版本必须确认使用关系并通过缓存 owner 恢复权限。
 
 缓存位于 `<state-root>/skill-cache`，由 Evo 生成清单、恢复权限记录和引用登记。查看和回收使用正式入口，`--version` 采用查询返回的短版本别名：
 
@@ -191,6 +267,21 @@ python.exe development/agent-evaluation/agent_eval.py evo skill-cache-prune --pr
 ```
 
 `skill-cache-status` 的 `used_bytes` 汇总已发布版本文件，`staging` 列出未完成物化；包含暂存、队列和工作区的总占用仍由 `resources` 查询。`skill-cache-prune` 只处理显式指定且没有受管引用的版本，也可按暂存别名恢复中断的物化；与正在准备同一版本的过程互斥，工作区仍在使用时拒绝删除。缓存清单和恢复记录由入口维护，不手工修改 ACL、链接或登记文件。
+
+### Codex 运行缓存收敛
+
+`runtime_cache.py` 管理 attempt 中的 `codex-runtime-home/plugins/cache` 和 `codex-runtime-home/cache/remote_plugin_catalog`，不处理其他目录。收据、原生会话、轨迹、用量、评分、来源及工作区修改证据继续由原 owner 保存。仅在 `receipt.json` 与 `codex-result.json` 均可读取且证明执行已结束、SQLite 作业状态也已结束、临时认证已移除后归档；运行中、待恢复及证据不齐的目录保持原样。`awaiting_human` 不单独阻止已结束评测的缓存归档。
+
+`runtime-cache-preview` 只读扫描固定目录并估算可回收空间。`runtime-cache-apply` 在根目录的 `runtime-cache-archive/files/<sha256>/<part>.bin` 登记原始内容；首份直接建立硬链接，不复制数据，后续相同内容复用它，并按 NTFS 链接上限分片。原路径与归档均只读，内容和普通读取方式保持不变；逐文件映射追加到 journal，可据内容身份恢复。运行中的 attempt 不引用该归档作为可变缓存，正式恢复只读消费旧证据，不以已封存的 runtime home 重新启动 CLI。
+
+仅对较大的 remote catalog 归档尝试透明 NTFS 压缩，保留原文字节。报告区分逻辑大小、按文件身份去重后的存储大小、已回收字节与压缩诊断；`resources` 同样按文件身份与压缩后的大小统计。压缩失败不影响原评测结果。
+
+```powershell
+python.exe development/agent-evaluation/agent_eval.py evo runtime-cache-preview --root $EvoState --view machine --output C:/local/reports/runtime-cache-preview.json
+python.exe development/agent-evaluation/agent_eval.py evo runtime-cache-apply --root $EvoState --view machine --output C:/local/reports/runtime-cache-apply.json
+```
+
+`--root` 可指向 state 或旧实验总根；入口按每个 attempt 最近的 SQLite 只读判断状态，并复用对应生命周期锁。输出文件须位于治理根之外。后续运行在收据落盘、结算结束后自动处理当前 attempt，不反复扫描全部历史；治理失败只留诊断，不修改结果、评分或作业状态。旧数据可显式 preview/apply，重复执行跳过已登记文件。
 
 执行后若观察到共享输入或引用被污染，attempt 中的 `skill-cache-invalid.json` 由 Codex adapter 保存当次无效事实，恢复入口继续保留该判断和已知用量。后来恢复文件或解除链接不能倒推原评测输入有效；该记录随本次证据归档，不手工删除以恢复评分。
 

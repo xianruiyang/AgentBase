@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -307,15 +308,18 @@ def run_codex_job(
     if not isinstance(source_roots, list) or any(not isinstance(value, str) for value in source_roots):
         raise CodexAdapterPrecondition("candidate_source_roots must be an array of paths")
     try:
-        projection = agentbase_codex.stage_codex_component_projection(
-            project_root=project,
-            workspace=work,
-            selected=selected,
-            max_agents=max_agents,
-            candidate_source_roots=[Path(value) for value in source_roots],
-            skill_cache_root=skill_cache_root,
-            cache_cancel_check=cancel_check,
-        )
+        from .skill_cache import projection_lock
+        with (projection_lock(skill_cache_root.parent, cancel_check=cancel_check)
+              if skill_cache_root is not None else nullcontext()):
+            projection = agentbase_codex.stage_codex_component_projection(
+                project_root=project,
+                workspace=work,
+                selected=selected,
+                max_agents=max_agents,
+                candidate_source_roots=[Path(value) for value in source_roots],
+                skill_cache_root=skill_cache_root,
+                cache_cancel_check=cancel_check,
+            )
     except (EvaluationError, OSError) as exc:
         raise CodexAdapterPrecondition(str(exc)) from exc
     prompt_path = attempt / "candidate-prompt.txt"

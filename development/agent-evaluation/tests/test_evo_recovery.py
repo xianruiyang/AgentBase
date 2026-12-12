@@ -38,6 +38,37 @@ def spec() -> dict:
 
 
 class EvoRecoveryTests(unittest.TestCase):
+    def test_failed_codex_reconciles_native_usage_without_model_or_quality_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project, state, work = root / 'project', root / 'state', root / 'work'
+            project.mkdir()
+            source = project / 'spec.json'
+            source.write_text(json.dumps(spec()), encoding='utf-8')
+            store = Store(state)
+            store.initialize(max_disk_mb=64, min_free_mb=1)
+            study = submit(store, source, project, work)
+            claimed = store.claim(study)
+            attempt = state / 'jobs' / f'j{claimed["id"]}'
+            attempt.mkdir(parents=True)
+            with store.connect(True) as db:
+                job_runtime = {**claimed['runtime'], 'adapter': 'codex'}
+                db.execute('UPDATE jobs SET runtime=? WHERE id=?', (json.dumps(job_runtime), claimed['id']))
+            raw = {'schema': 'agentbase.evo-codex-run/v1', 'status': 'failed', 'model_invoked': True,
+                   'root_thread_id': 'root', 'usage_complete': False, 'usage': {'total_tokens': None}}
+            immutable_json(attempt / 'codex-result.json', raw)
+            immutable_json(attempt / 'intent.json', {'execution_identity': claimed['identity']})
+            store.finish(claimed['id'], 'failed', error='capacity')
+            recovered = {**raw, 'usage_complete': True, 'usage': {'total_tokens': 29}}
+            with (mock.patch('evo.codex_adapter.recover_codex_artifacts', return_value={'raw_receipt': recovered}),
+                  mock.patch('evo.runtime.run_command', side_effect=AssertionError('must not rerun'))):
+                recover(store, study)
+            current = store.jobs(study)[0]
+            self.assertEqual((current['state'], current['usage'], current['usage_complete'], current['error']),
+                             ('failed', 29, True, 'capacity'))
+            self.assertIsNone(current['receipt'])
+            self.assertFalse((attempt / 'receipt.json').exists())
+
     def test_confirm_stopped_releases_cancelled_job_without_fabricating_usage_or_result(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

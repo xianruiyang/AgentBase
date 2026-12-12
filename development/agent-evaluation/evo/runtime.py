@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from pathlib import Path
 from typing import Any
 
-from evaluation_core import CaseLock, EvaluationError
+from evaluation_core import CaseLock, EvaluationError, write_json_atomic
 from .selection import build_plan
 from .spec import ARTIFACT_SCHEMA, EvoError, load_spec, read_json
 from .store import ACTIVE, RESOURCE_HELD, Store, canonical, fingerprint, positive
@@ -25,6 +25,19 @@ class RetryLater(EvoError):
 
 
 EXECUTION_RECIPE_VERSION = '3'
+
+
+def _auto_converge_runtime_cache(store: Store, attempt: Path) -> None:
+    """Converge after the immutable subject receipt exists; never affect it."""
+    try:
+        from .runtime_cache import RuntimeCache
+        RuntimeCache(store.root).apply(only_attempt=attempt)
+    except Exception as exc:  # pragma: no cover - filesystem dependent
+        try:
+            write_json_atomic(attempt / 'runtime-cache-convergence-error.json', {
+                'schema': 'agentbase-evo-runtime-cache-error/v1', 'error': str(exc)[:700]})
+        except Exception:
+            pass
 
 
 def inside(root: Path, relative: str) -> Path:
@@ -128,7 +141,8 @@ def execution_sources(spec: dict, job: dict, project: Path, roots: list[Path]) -
     return sources
 
 
-def execution_recipe(adapter: str, project: Path, *, swe: bool = False, code_reading: bool = False) -> dict:
+def execution_recipe(adapter: str, project: Path, *, swe: bool = False, code_reading: bool = False,
+                     mixed_evidence: bool = False) -> dict:
     paths = [Path(__file__).with_name('env_pool.py')]
     if adapter == 'codex':
         evaluation_root = Path(__file__).resolve().parent.parent
@@ -143,7 +157,12 @@ def execution_recipe(adapter: str, project: Path, *, swe: bool = False, code_rea
                           evaluation_root / 'windows_verifier.py', evaluation_root / 'agent_eval.py'])
         if code_reading:
             paths.extend([Path(__file__).with_name('code_reading_adapter.py'),
-                          Path(__file__).with_name('code_reading_catalog.py')])
+                          Path(__file__).with_name('code_reading_catalog.py'),
+                          Path(__file__).with_name('location_scoring.py')])
+        if mixed_evidence:
+            paths.extend(Path(__file__).with_name(name) for name in (
+                'mixed_evidence_adapter.py', 'mixed_evidence_catalog.py', 'mixed_evidence_fixture.py',
+                'mixed_evidence_scoring.py', 'code_reading_catalog.py'))
     files = []
     for path in paths:
         if not path.is_file():
@@ -186,8 +205,10 @@ def submit(store: Store, spec_path: Path, project: Path, work: Path) -> int:
             validate_argv(runtime.get('argv'))
         elif not all(isinstance(runtime.get(k), str) and runtime[k] for k in ('model', 'reasoning_effort')):
             raise EvoError('Codex model and reasoning_effort must be explicitly selected in runtime')
-        if runtime.get('swe') is not None and runtime.get('code_reading') is not None:
-            raise EvoError('runtime cannot combine SWE and code-reading domain bindings')
+        if sum(runtime.get(key) is not None for key in ('swe', 'code_reading', 'mixed_evidence')) > 1:
+            if runtime.get('swe') is not None and runtime.get('code_reading') is not None:
+                raise EvoError('runtime cannot combine SWE and code-reading bindings')
+            raise EvoError('runtime cannot combine mixed-evidence with other domain bindings')
         if runtime.get('swe') is not None:
             if runtime['adapter'] != 'codex':
                 raise EvoError('runtime.swe requires runtime.adapter=codex')
@@ -201,6 +222,11 @@ def submit(store: Store, spec_path: Path, project: Path, work: Path) -> int:
             runtime['code_reading'] = validate_code_reading(runtime)
             from .code_reading_adapter import validate_roots as validate_code_reading_roots
             validate_code_reading_roots(runtime['code_reading'], state_root=store.root, work_root=work)
+        if runtime.get('mixed_evidence') is not None:
+            if runtime['adapter'] != 'codex':
+                raise EvoError('runtime.mixed_evidence requires runtime.adapter=codex')
+            from .mixed_evidence_adapter import validate_binding as validate_mixed_evidence
+            runtime['mixed_evidence'] = validate_mixed_evidence(runtime, project_root=project)
         files = runtime.get('files', [])
         if not isinstance(files, list):
             raise EvoError('runtime.files must be an array')
@@ -216,7 +242,8 @@ def submit(store: Store, spec_path: Path, project: Path, work: Path) -> int:
         roots = candidate_roots(store, runtime, project, work)
         job['source_inventory'] = execution_sources(spec, job, project, roots)
         job['execution_recipe'] = execution_recipe(runtime['adapter'], project, swe=runtime.get('swe') is not None,
-                                                   code_reading=runtime.get('code_reading') is not None)
+                                                   code_reading=runtime.get('code_reading') is not None,
+                                                   mixed_evidence=runtime.get('mixed_evidence') is not None)
         job['execution_identity'] = job_identity(spec, job, item)
     return store.submit(spec, jobs, project, work)
 
@@ -268,7 +295,10 @@ def _persisted_model_invoked(attempt: Path, known: bool) -> bool:
 
 
 def disk_bytes(*roots: Path, allowed_links: set[Path] | None = None) -> int:
+    from .runtime_cache import storage_bytes
+
     total = 0
+    seen_files: set[tuple[int, int]] = set()
     allowed = {path.absolute() for path in (allowed_links or set())}
     for root in roots:
         if not root.exists():
@@ -283,7 +313,12 @@ def disk_bytes(*roots: Path, allowed_links: set[Path] | None = None) -> int:
             if path.is_symlink() or path.is_junction():
                 raise EvoError('managed storage contains a link')
             if path.is_file():
-                total += path.stat().st_size
+                info = path.stat()
+                identity = (info.st_dev, info.st_ino)
+                if identity in seen_files:
+                    continue
+                seen_files.add(identity)
+                total += storage_bytes(path, info)
     return total
 
 
@@ -344,7 +379,9 @@ def resources(store: Store, study: int | None = None) -> dict:
     unique_roots = managed_storage_roots(store)
     managed_error = None
     try:
-        managed = disk_bytes(*unique_roots, allowed_links=managed_skill_links(store))
+        from .skill_cache import projection_lock
+        with projection_lock(store.root):
+            managed = disk_bytes(*unique_roots, allowed_links=managed_skill_links(store))
     except (OSError, EvoError) as exc:
         managed = None
         managed_error = str(exc)[:500]
@@ -384,6 +421,12 @@ def resources(store: Store, study: int | None = None) -> dict:
 
 
 def prepare_workspace(store: Store, study: dict, job: dict) -> Path:
+    from .skill_cache import projection_lock
+    with projection_lock(store.root):
+        return _prepare_workspace(store, study, job)
+
+
+def _prepare_workspace(store: Store, study: dict, job: dict) -> Path:
     project, work = Path(study['project']), Path(study['work'])
     config = store.config()
     from .env_pool import EnvironmentPool
@@ -688,6 +731,29 @@ def _complete_from_raw(store: Store, study: dict, job: dict, installed_codex_roo
         receipt['facts'] = _facts(study, job, receipt)
         immutable_json(attempt / 'receipt.json', receipt)
         settle(store, job, receipt)
+        _auto_converge_runtime_cache(store, attempt)
+        return True
+    if job['runtime'].get('mixed_evidence') is not None:
+        from .mixed_evidence_adapter import grade_attempt
+        item = next(item for item in study['spec']['evaluations']['items'] if item['id'] == job['plan']['item'])
+        graded = grade_attempt(item, job['runtime']['mixed_evidence'], attempt / 'codex-logs' / 'last-message.txt',
+                               attempt, recovered_trace)
+        receipt = {
+            'schema': 'agentbase-evo-run/v1', 'execution_identity': job['identity'],
+            'attempt': job.get('attempt_seq', 1), 'job': job['id'], 'study': job['study'],
+            'codex': raw, 'mixed_evidence': graded['score'], 'subject_seconds': raw.get('duration_seconds', 0),
+            'values': graded['values'], 'usage': raw.get('usage', {}).get('total_tokens'),
+            'usage_complete': bool(raw.get('usage_complete')),
+            'trace': recovered_trace if recovered_trace is not None else {
+                'schema': 'agentbase.evo-codex-trace/v1', 'capability': 'unavailable', 'observed': [],
+                'missing': ['recover requires installed Codex root to rebuild trace'], 'private_reasoning_archived': False,
+            },
+            'awaiting_human': bool(job['runtime'].get('rubric')),
+        }
+        receipt['facts'] = _facts(study, job, receipt)
+        immutable_json(attempt / 'receipt.json', receipt)
+        settle(store, job, receipt)
+        _auto_converge_runtime_cache(store, attempt)
         return True
     if job['runtime'].get('code_reading') is not None:
         from .code_reading_adapter import grade_attempt
@@ -708,6 +774,7 @@ def _complete_from_raw(store: Store, study: dict, job: dict, installed_codex_roo
         receipt['facts'] = _facts(study, job, receipt)
         immutable_json(attempt / 'receipt.json', receipt)
         settle(store, job, receipt)
+        _auto_converge_runtime_cache(store, attempt)
         return True
     receipt: dict[str, Any] = {
         'schema': 'agentbase-evo-run/v1', 'execution_identity': job['identity'],
@@ -738,6 +805,7 @@ def _complete_from_raw(store: Store, study: dict, job: dict, installed_codex_roo
     receipt['facts'] = _facts(study, job, receipt)
     immutable_json(attempt / 'receipt.json', receipt)
     settle(store, job, receipt)
+    _auto_converge_runtime_cache(store, attempt)
     return True
 
 
@@ -829,6 +897,7 @@ def execute(store: Store, job: dict, installed_codex_root: Path | None) -> None:
     attempt = store.root / 'jobs' / f'j{job["id"]}'
     receipt_path = attempt / 'receipt.json'
     invoked = False
+    fixture_session = None
     try:
         check_roots(Path(study['project']), store.root, Path(study['work']), installed_codex_root)
         roots = candidate_roots(store, job['runtime'], Path(study['project']), Path(study['work']), installed_codex_root)
@@ -837,6 +906,9 @@ def execute(store: Store, job: dict, installed_codex_root: Path | None) -> None:
             return
         if job['runtime']['adapter'] == 'codex' and _complete_from_raw(store, study, job, installed_codex_root):
             return
+        if job['plan'].get('repeat_cli_identity'):
+            from .repeat import verify_cli
+            verify_cli(job['plan']['repeat_cli_identity'])
         attempt.mkdir(parents=True, exist_ok=True)
         runtime = job['runtime']
         cancelled = lambda: store.study(job['study'])['state'] == 'cancelled'
@@ -874,6 +946,10 @@ def execute(store: Store, job: dict, installed_codex_root: Path | None) -> None:
                     raise EvoError('frozen code-reading snapshot changed since submit')
                 validate_code_reading_roots(runtime['code_reading'], state_root=store.root,
                                             work_root=Path(study['work']), installed_codex_root=installed_codex_root)
+            if runtime.get('mixed_evidence') is not None:
+                from .mixed_evidence_adapter import validate_binding as validate_mixed_evidence
+                if validate_mixed_evidence(runtime, project_root=Path(study['project'])) != runtime['mixed_evidence']:
+                    raise EvoError('frozen mixed-evidence environment changed since submit')
         store.phase(job['id'], 'running')
         if cancelled():
             raise EvoError('cancelled before subject launch')
@@ -904,6 +980,14 @@ def execute(store: Store, job: dict, installed_codex_root: Path | None) -> None:
                     # The Codex adapter gives an item prompt precedence over a runtime prompt.
                     item['prompt'] = subject_prompt(item, runtime['code_reading'])
                     task_options['output_schema'] = answer_schema(runtime['code_reading'].get('answer_format', 'flat-v1'))
+                elif runtime.get('mixed_evidence') is not None:
+                    from .mixed_evidence_adapter import FixtureSession, answer_schema, subject_prompt
+                    fixture_session = FixtureSession(runtime['mixed_evidence'], workspace, attempt).start()
+                    codex_spec = copy.deepcopy(study['spec'])
+                    item = next(item for item in codex_spec['evaluations']['items'] if item['id'] == job['plan']['item'])
+                    item['prompt'] = subject_prompt(item, runtime['mixed_evidence'], fixture_session.entry)
+                    task_options['output_schema'] = answer_schema()
+                    task_options['task_runtime_bin'] = fixture_session.bin
                 result = run_codex_job(project_root=Path(study['project']), workspace=workspace, attempt_root=attempt,
                                        installed_codex_root=installed_codex_root, spec=codex_spec, job=codex_plan,
                                        process_environment=os.environ, timeout_seconds=runtime['timeout_seconds'],
@@ -913,6 +997,8 @@ def execute(store: Store, job: dict, installed_codex_root: Path | None) -> None:
                 invoked = False if marker is False else (attempt / 'codex-rollout-before.json').exists()
                 raise
             raw = result.get('raw_receipt', result)
+            if fixture_session is not None:
+                fixture_session.close()
             invoked = bool(result.get('model_invoked'))
             if isinstance(raw, str):
                 raw = read_json(Path(raw))
@@ -944,6 +1030,13 @@ def execute(store: Store, job: dict, installed_codex_root: Path | None) -> None:
                 )
                 receipt['swe'] = swe_result
                 receipt['values'] = swe_result['values']
+            elif runtime.get('mixed_evidence') is not None:
+                from .mixed_evidence_adapter import grade_attempt
+                item = next(item for item in study['spec']['evaluations']['items'] if item['id'] == job['plan']['item'])
+                graded = grade_attempt(item, runtime['mixed_evidence'], attempt / 'codex-logs' / 'last-message.txt',
+                                       attempt, result.get('trace'))
+                receipt['mixed_evidence'] = graded['score']
+                receipt['values'] = graded['values']
             elif runtime.get('code_reading') is not None:
                 from .code_reading_adapter import grade_attempt
                 item = next(item for item in study['spec']['evaluations']['items'] if item['id'] == job['plan']['item'])
@@ -963,6 +1056,7 @@ def execute(store: Store, job: dict, installed_codex_root: Path | None) -> None:
         receipt['facts'] = _facts(study, job, receipt)
         immutable_json(receipt_path, receipt)
         settle(store, job, receipt)
+        _auto_converge_runtime_cache(store, attempt)
     except RetryLater as exc:
         store.defer(job['id'], str(exc))
         return
@@ -1002,6 +1096,9 @@ def execute(store: Store, job: dict, installed_codex_root: Path | None) -> None:
                     pool.quarantine(workspace, str(exc))
                 else:
                     pool.release(workspace)
+    finally:
+        if fixture_session is not None:
+            fixture_session.close()
 
 
 def settle(store: Store, job: dict, receipt: dict) -> None:
@@ -1087,7 +1184,8 @@ def recover(store: Store, study: int, installed_codex_root: Path | None = None, 
             refreshed['execution_recipe'] = execution_recipe(
                 prior['runtime']['adapter'], Path(store.study(study)['project']),
                 swe=prior['runtime'].get('swe') is not None,
-                code_reading=prior['runtime'].get('code_reading') is not None)
+                code_reading=prior['runtime'].get('code_reading') is not None,
+                mixed_evidence=prior['runtime'].get('mixed_evidence') is not None)
             item = next(item for item in store.study(study)['spec']['evaluations']['items'] if item['id'] == refreshed['item'])
             refreshed['execution_identity'] = job_identity(store.study(study)['spec'], refreshed, item)
             attempt_root = store.root / 'jobs' / f'j{retry_not_invoked}'
@@ -1104,6 +1202,24 @@ def recover(store: Store, study: int, installed_codex_root: Path | None = None, 
                                     identity=refreshed['execution_identity'], plan=refreshed)
         for job in store.jobs(study):
             raw_path = store.root / 'jobs' / f'j{job["id"]}' / 'codex-result.json'
+            if (job['state'] == 'failed' and job['runtime']['adapter'] == 'codex'
+                    and not job['usage_complete'] and raw_path.is_file()):
+                prior_raw = read_json(raw_path)
+                if prior_raw.get('model_invoked') is True and prior_raw.get('root_thread_id'):
+                    attempt = raw_path.parent
+                    if read_json(attempt / 'intent.json').get('execution_identity') != job['identity']:
+                        raise EvoError('failed usage recovery intent does not match its job')
+                    from .codex_adapter import recover_codex_artifacts
+                    raw = recover_codex_artifacts(
+                        project_root=Path(store.study(study)['project']), attempt_root=attempt,
+                        installed_codex_root=installed_codex_root)['raw_receipt']
+                    usage = raw.get('usage', {}).get('total_tokens')
+                    if (raw.get('status') == 'failed' and raw.get('usage_complete') is True
+                            and raw.get('root_thread_id') == prior_raw['root_thread_id']
+                            and type(usage) is int and usage >= 0):
+                        store.finish(job['id'], 'failed', receipt=job.get('receipt'), usage=usage,
+                                     usage_complete=True, error=job.get('error'))
+                    continue
             if (job['runtime']['adapter'] == 'codex'
                     and job['state'] in ('completed', 'awaiting_human')
                     and not job['usage_complete']):

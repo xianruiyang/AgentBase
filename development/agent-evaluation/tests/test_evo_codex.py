@@ -369,7 +369,7 @@ class EvoCodexAdapterTests(unittest.TestCase):
             config = tomllib.loads(Path(projection["config_path"]).read_text(encoding="utf-8"))
             self.assertEqual(config["agents"]["max_concurrent_threads_per_session"], 1)
             self.assertFalse(config["agents"]["enabled"])
-            self.assertFalse(config["features"]["multi_agent"])
+            self.assertNotIn("multi_agent", config.get("features", {}))
 
     def test_single_root_rejects_selected_agent_profiles_and_enabled_setting(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -565,6 +565,33 @@ class EvoCodexAdapterTests(unittest.TestCase):
             self.assertEqual(root_record["requests"][0]["requested_model"], "gpt-5.6-sol")
             self.assertEqual(root_record["requests"][0]["usage"], usage)
             self.assertTrue(root_record["requests"][0]["complete"])
+
+    def test_failed_exec_uses_terminated_native_usage_without_inventing_exec_usage(self) -> None:
+        usage = {"total_tokens": 13, "input_tokens": 10, "cached_input_tokens": 4,
+                 "cache_write_input_tokens": 1, "output_tokens": 3, "reasoning_output_tokens": 1}
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            before = agentbase_codex.candidate_rollout_snapshot(home)
+            path = home / "sessions" / "root.jsonl"
+            self._write_rollout(path, "root", usage)
+            raw = {"status": "failed", "exit_code": 1, "model_invoked": True,
+                   "root_thread_id": "root", "root_usage_complete": False,
+                   "root_usage": dict.fromkeys(usage)}
+            result = agentbase_codex.finalize_candidate_agent_usage(raw, codex_home=home, before=before)
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["root_usage"], raw["root_usage"])
+            self.assertEqual(result["usage"], usage)
+            self.assertTrue(result["usage_complete"])
+            self.assertEqual(result["root_usage_source"], "terminated-native-rollout-exec-usage-incomplete")
+            partial = {**raw, "root_usage": {**raw["root_usage"], "input_tokens": 11}}
+            with self.assertRaisesRegex(EvaluationError, "disagrees"):
+                agentbase_codex.finalize_candidate_agent_usage(partial, codex_home=home, before=before)
+            completed = {**raw, "status": "completed", "exit_code": 0}
+            with self.assertRaises(EvaluationError):
+                agentbase_codex.finalize_candidate_agent_usage(completed, codex_home=home, before=before)
+            path.write_text('\n'.join(path.read_text(encoding='utf-8').splitlines()[:-1]) + '\n', encoding='utf-8')
+            with self.assertRaises(EvaluationError):
+                agentbase_codex.finalize_candidate_agent_usage(raw, codex_home=home, before=before)
 
     def test_usage_refuses_to_claim_complete_when_observed_child_rollout_is_missing(self) -> None:
         usage = {

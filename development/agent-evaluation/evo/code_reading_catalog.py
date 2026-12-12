@@ -12,6 +12,9 @@ from .spec import EvoError, read_json
 
 SOURCE_SCHEMA = 'agentbase.code-reading-source/v1'
 CATALOG_SCHEMA = 'agentbase-evo-code-reading-catalog/v1'
+SOURCE_SCHEMA_V2 = 'agentbase.code-reading-source/v2'
+CATALOG_SCHEMA_V2 = 'agentbase-evo-code-reading-catalog/v2'
+CATALOG_SCHEMAS = (CATALOG_SCHEMA, CATALOG_SCHEMA_V2)
 MAX_SNAPSHOT_FILES = 200_000
 MAX_SNAPSHOT_BYTES = 8 * 1024**3
 
@@ -75,7 +78,7 @@ def _location(value: Any, where: str) -> dict[str, Any]:
 
 def import_catalog(source_path: Path, snapshot_root: Path) -> dict[str, Any]:
     source = read_json(source_path)
-    if source.get('schema') != SOURCE_SCHEMA or set(source) != {'schema', 'id', 'version', 'items', 'groups'}:
+    if source.get('schema') not in (SOURCE_SCHEMA, SOURCE_SCHEMA_V2) or set(source) != {'schema', 'id', 'version', 'items', 'groups'}:
         raise EvoError(f'code-reading source must use {SOURCE_SCHEMA} and contain only its declared fields')
     declared_root = snapshot_root.absolute()
     if declared_root.is_symlink() or declared_root.is_junction():
@@ -84,9 +87,11 @@ def import_catalog(source_path: Path, snapshot_root: Path) -> dict[str, Any]:
     if not root.is_dir():
         raise EvoError('prepared snapshot root is unavailable')
     seen, snapshots, items = set(), {}, []
+    positions = source['schema'] == SOURCE_SCHEMA_V2
     for index, item in enumerate(source['items']):
         where = f'items[{index}]'
-        required = {'id', 'family', 'workspace', 'prompt', 'answer_max_lines', 'required_locations'}
+        required = {'id', 'family', 'workspace', 'prompt', 'answer_max_lines',
+                    'position_rubric' if positions else 'required_locations'}
         if not isinstance(item, dict) or not required.issubset(item) or set(item) - {*required, 'supporting'}:
             raise EvoError(f'{where} fields differ from the code-reading task contract')
         identity = item['id']
@@ -108,13 +113,18 @@ def import_catalog(source_path: Path, snapshot_root: Path) -> dict[str, Any]:
             raise EvoError(f'{where}.workspace leaves snapshot root')
         if workspace not in snapshots:
             snapshots[workspace] = snapshot_inventory(target)
-        locations = [_location(value, f'{where}.required_locations[{i}]')
-                     for i, value in enumerate(item['required_locations'])]
+        if positions:
+            from .location_scoring import rubric_locations, validate_rubric
+            validate_rubric(item['position_rubric'], {e['path'] for e in snapshots[workspace]['files']}, target)
+            locations = rubric_locations(item['position_rubric'])
+        else:
+            locations = [_location(value, f'{where}.required_locations[{i}]')
+                         for i, value in enumerate(item['required_locations'])]
         if not locations:
             raise EvoError(f'{where}.required_locations must not be empty')
         semantic_locations = [tuple((key, location[key]) for key in ('path', 'line', 'start_line', 'end_line') if key in location)
                               for location in locations]
-        if len(set(semantic_locations)) != len(semantic_locations):
+        if not positions and len(set(semantic_locations)) != len(semantic_locations):
             raise EvoError(f'{where}.required_locations contains a duplicate location')
         line_counts: dict[str, int] = {}
         for location in locations:
@@ -135,14 +145,14 @@ def import_catalog(source_path: Path, snapshot_root: Path) -> dict[str, Any]:
         supporting = item.get('supporting', [])
         if not isinstance(supporting, list) or any(not isinstance(value, str) or not value for value in supporting):
             raise EvoError(f'{where}.supporting must contain strings')
-        items.append({**item, 'workspace': workspace, 'required_locations': locations,
+        items.append({**item, 'workspace': workspace, **({} if positions else {'required_locations': locations}),
                       **({'supporting': supporting} if supporting else {})})
     groups = source['groups']
     if not isinstance(groups, list) or any(not isinstance(group, dict) or set(group) != {'id', 'items'} for group in groups):
         raise EvoError('groups must contain only id/items')
     if any(task not in seen for group in groups for task in group['items']):
         raise EvoError('group references an unknown code-reading item')
-    return {'schema': CATALOG_SCHEMA, 'id': source['id'], 'version': source['version'],
+    return {'schema': CATALOG_SCHEMA_V2 if positions else CATALOG_SCHEMA, 'id': source['id'], 'version': source['version'],
             'source_sha256': _sha256(source_path.resolve()), 'snapshots': snapshots,
             'items': items, 'groups': copy.deepcopy(groups)}
 
@@ -151,7 +161,7 @@ def load_catalog(path: Path, expected_sha256: str | None = None) -> dict[str, An
     if expected_sha256 is not None and _sha256(path.resolve()) != expected_sha256:
         raise EvoError('code-reading catalog changed from its explicit binding')
     value = read_json(path)
-    if value.get('schema') != CATALOG_SCHEMA or set(value) != {'schema', 'id', 'version', 'source_sha256', 'snapshots', 'items', 'groups'}:
+    if value.get('schema') not in CATALOG_SCHEMAS or set(value) != {'schema', 'id', 'version', 'source_sha256', 'snapshots', 'items', 'groups'}:
         raise EvoError(f'invalid {CATALOG_SCHEMA} catalog')
     if not isinstance(value.get('id'), str) or not value['id'] or not isinstance(value.get('version'), str) \
             or not value['version'] or not re.fullmatch(r'[0-9a-f]{64}', str(value.get('source_sha256'))):
@@ -183,17 +193,24 @@ def load_catalog(path: Path, expected_sha256: str | None = None) -> dict[str, An
     if not isinstance(value['items'], list) or not value['items']:
         raise EvoError('code-reading catalog items must be nonempty')
     ids = set()
+    positions = value['schema'] == CATALOG_SCHEMA_V2
     for index, item in enumerate(value['items']):
-        required = {'id', 'family', 'workspace', 'prompt', 'answer_max_lines', 'required_locations'}
+        required = {'id', 'family', 'workspace', 'prompt', 'answer_max_lines',
+                    'position_rubric' if positions else 'required_locations'}
         if not isinstance(item, dict) or not required.issubset(item) or set(item) - {*required, 'supporting'} \
                 or not isinstance(item['id'], str) or not item['id'] or item['id'] in ids \
                 or item['workspace'] not in snapshot_paths:
             raise EvoError(f'code-reading catalog item {index} is invalid')
         ids.add(item['id'])
-        locations = [_location(row, f'items[{index}].required_locations') for row in item['required_locations']]
+        if positions:
+            from .location_scoring import rubric_locations, validate_rubric
+            validate_rubric(item['position_rubric'], snapshot_paths[item['workspace']])
+            locations = rubric_locations(item['position_rubric'])
+        else:
+            locations = [_location(row, f'items[{index}].required_locations') for row in item['required_locations']]
         semantic = [tuple((key, row[key]) for key in ('path', 'line', 'start_line', 'end_line') if key in row)
                     for row in locations]
-        if not locations or len(semantic) != len(set(semantic)) \
+        if not locations or (not positions and len(semantic) != len(set(semantic))) \
                 or any(row['path'] not in snapshot_paths[item['workspace']] for row in locations):
             raise EvoError(f'code-reading catalog item {index} answer locations are invalid')
         if not isinstance(item['family'], str) or not item['family'] or not isinstance(item['prompt'], str) \
@@ -226,7 +243,7 @@ def resolve_catalog(spec: dict[str, Any], spec_path: Path) -> dict[str, Any]:
     if not isinstance(binding, dict) or set(binding) != {'source', 'sha256'}:
         raise EvoError('evaluations.catalog requires source and sha256')
     path = (spec_path.parent / binding['source']).resolve()
-    if read_json(path).get('schema') != CATALOG_SCHEMA:
+    if read_json(path).get('schema') not in CATALOG_SCHEMAS:
         return spec
     catalog = load_catalog(path, binding['sha256'])
     runtime = spec.get('runtime', {})
@@ -248,9 +265,10 @@ def resolve_catalog(spec: dict[str, Any], spec_path: Path) -> dict[str, Any]:
         snapshot = catalog['snapshots'][item['workspace']]
         result['evaluations']['items'].append({
             'id': item['id'], 'family': item['family'], 'input_version': snapshot['tree_sha256'],
-            'protocol': 'code-reading-locations/v1', 'observations': observations,
+            'protocol': 'code-reading-locations/v2' if 'position_rubric' in item else 'code-reading-locations/v1', 'observations': observations,
             'prompt': item['prompt'], 'answer_max_lines': item['answer_max_lines'],
-            'required_locations': copy.deepcopy(item['required_locations']),
+            **({'position_rubric': copy.deepcopy(item['position_rubric'])} if 'position_rubric' in item else
+               {'required_locations': copy.deepcopy(item['required_locations'])}),
             'runtime': {'code_reading': {**({'snapshot_root': str(snapshot_root.resolve())} if snapshot_root else {}),
                                          **answer_options,
                                          'workspace': item['workspace'], 'snapshot': copy.deepcopy(snapshot)}},

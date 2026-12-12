@@ -16,7 +16,6 @@ from evaluation_core import (
     apply_windows_adapter_baseline,
     canonical_bytes,
     capture_candidate_patch,
-    create_workspace,
     ensure_evaluation_roots,
     find_matching_qualification,
     find_qualification_receipts,
@@ -31,6 +30,7 @@ from evaluation_core import (
     verify_windows_adapter_assets,
 )
 from windows_verifier import prepare_dependencies
+from dependency_workspace import create_workspace, owns_workspace, release_workspace
 
 from .spec import EvoError, read_json
 
@@ -214,7 +214,9 @@ def prepare_job(
             })
         except Exception:
             if workspace.exists():
-                remove_managed_tree(work_root, require_within(work_root, workspace))
+                managed = require_within(work_root, workspace)
+                if not release_workspace(work_root, managed, owner=relative_name):
+                    remove_managed_tree(work_root, managed)
             raise
 
 
@@ -307,6 +309,9 @@ def cleanup_job(runtime: Mapping[str, Any], attempt_root: Path, *, project_root:
     work_root = Path(runtime["swe"]["work_root"]).resolve()
     workspace = Path(str(state["workspace"])).resolve()
     managed = require_within(work_root, workspace)
+    owner = f"evo/{runtime['swe'].get('owner_namespace')}/s{state.get('study')}/j{state.get('job')}/candidate"
+    if not owns_workspace(managed, owner):
+        return {"removed": False, "retained_for_reuse": True}
     if managed.exists():
         projection_manifest = managed / '.agentbase' / 'evo-codex-projection.json'
         if projection_manifest.is_file():
@@ -319,5 +324,7 @@ def cleanup_job(runtime: Mapping[str, Any], attempt_root: Path, *, project_root:
                 cache.validate_workspace_references(managed, references, content=False)
                 for reference in references:
                     cache.remove_reference(reference)
+        if release_workspace(work_root, managed, owner=owner):
+            return {"removed": False, "retained_for_reuse": True}
         remove_managed_tree(work_root, managed)
     return {"removed": True}

@@ -2,7 +2,7 @@
   "schema": "agentbase.windows-swe-api-pricing/v1",
   "basis": "official-openai-standard-api-text-token-pricing",
   "currency": "USD",
-  "observed_at": "2026-08-24",
+  "observed_at": "2026-12-12",
   "actual_billing_observed": false,
   "cost_unit": "usd_nanos",
   "long_context": {
@@ -24,6 +24,48 @@
     "gpt-5.6": "gpt-5.6-sol"
   },
   "models": {
+    "gpt-6.3-astra": {
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+      "input_usd_nanos_per_token": 8000,
+      "cached_input_usd_nanos_per_token": 400,
+      "output_usd_nanos_per_token": 40000
+    },
+    "gpt-6.2-astra": {
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
+      "input_usd_nanos_per_token": 8000,
+      "cached_input_usd_nanos_per_token": 400,
+      "output_usd_nanos_per_token": 40000
+    },
+    "gpt-6.2-sol": {
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+      "input_usd_nanos_per_token": 2000,
+      "cached_input_usd_nanos_per_token": 100,
+      "output_usd_nanos_per_token": 10000
+    },
+    "gpt-6.1-sol": {
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.1-sol",
+      "input_usd_nanos_per_token": 2000,
+      "cached_input_usd_nanos_per_token": 100,
+      "output_usd_nanos_per_token": 10000
+    },
+    "gpt-6.1-terra": {
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.1-terra",
+      "input_usd_nanos_per_token": 1000,
+      "cached_input_usd_nanos_per_token": 50,
+      "output_usd_nanos_per_token": 5000
+    },
+    "gpt-6-sol": {
+      "source": "https://developers.openai.com/api/docs/models/gpt-6-sol",
+      "input_usd_nanos_per_token": 2000,
+      "cached_input_usd_nanos_per_token": 200,
+      "output_usd_nanos_per_token": 10000
+    },
+    "gpt-6-luna": {
+      "source": "https://developers.openai.com/api/docs/models/gpt-6-luna",
+      "input_usd_nanos_per_token": 100,
+      "cached_input_usd_nanos_per_token": 10,
+      "output_usd_nanos_per_token": 500
+    },
     "gpt-5.6-luna": {
       "source": "https://developers.openai.com/api/docs/models/gpt-5.6-luna",
       "input_usd_nanos_per_token": 200,
@@ -32,10 +74,9 @@
     },
     "gpt-5.6-sol": {
       "source": "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
-      "input_usd_nanos_per_token": 4000,
-      "cached_input_usd_nanos_per_token": 400,
-      "output_usd_nanos_per_token": 20000,
-      "price_note": "Promotional pricing shown by the source page and stated there as available at least through 2026-11-21."
+      "input_usd_nanos_per_token": 5000,
+      "cached_input_usd_nanos_per_token": 500,
+      "output_usd_nanos_per_token": 30000
     }
   }
 }

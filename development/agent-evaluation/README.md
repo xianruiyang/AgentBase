@@ -4,6 +4,8 @@
 
 Evo 通过 `agent_eval.py evo <action>` 使用，实际接口与数据生命周期见其说明。以下章节维护原 SWE 合同，Evo 不继承其中仅针对 SWE 的全组件默认投影、关闭 hooks 和逐题资格要求；共享投影、启动与用量仍归原 owner。
 
+补充只读取证能力使用 [EVO 混合取证题组](evo/README.md#使用本地混合只读取证题组)：项目内冻结 CLI、HTTP、网页、知识库和日志资料，按读取位置、范围或方法自动评分，可单独观察真实子代理完成后复用。题目与参考答案仍只在本地，不进入 Git 或部署内容。
+
 已有本地 SWE corpus 可通过 [`evo swe-import`](evo/README.md#使用本地-windows-swe-题组) 生成独立题组目录，再由研究规格引用。题组不定义模型、组件或运行参数；Evo 真正执行 SWE 题目时仍须消费原 SWE qualification 与独立 Verifier。导入和静态检查不会运行题目。
 
 ## 职责与真源
@@ -16,6 +18,7 @@ Evo 通过 `agent_eval.py evo <action>` 使用，实际接口与数据生命周�
 - `evo/swe_catalog.py`：本地 SWE 题组目录的静态投影与研究引用展开；原 corpus 继续持有题目权威，运行选择归研究规格。
 - `agentbase_codex.py` 与 `invoke_candidate.ps1`：候选题目提示和依赖运行时、工作区组件投影、Codex CLI 调用、JSONL 使用量和 API 等价成本收据。
 - `windows_verifier.py`：依赖准备、Windows adapter、patch 应用、检查、报告转换和固定 grader。
+- `dependency_workspace.py`：SWE 依赖环境的固定输入键、独占租用、完整性核对和复用；不持有题目评分或历史结果。
 - `evaluation_core.py`：路径边界、身份、锁、不可变收据、Git 工作区和通用状态。
 - `windows-adapters/`：本机 corpus 可引用的逐题、哈希固定 Windows fixture patch；真实 patch 不由 Git 分发。
 - `test_agent_evaluation_infrastructure.ps1`：模型禁用时的确定性组件验证。
@@ -26,7 +29,7 @@ Evo 通过 `agent_eval.py evo <action>` 使用，实际接口与数据生命周�
 
 ## 当前执行模型
 
-候选和 Verifier 都作为受信任的本地开发进程运行，但使用两个从同一固定 base 创建的独立工作区：
+候选和 Verifier 都作为受信任的本地开发进程运行，使用从同一固定 base 恢复、运行期间独占的独立工作区：
 
 ```text
 固定 task/base/assets
@@ -37,7 +40,7 @@ Evo 通过 `agent_eval.py evo <action>` 使用，实际接口与数据生命周�
 │  ├─ 已准备的题目依赖
 │  └─ 只输出受限 Git patch
 └─ verifier workspace
-   ├─ 独立安装同一题目依赖
+   ├─ 独占使用经核对的同一题目依赖
    ├─ Windows adapter 基线
    ├─ candidate patch
    ├─ hidden tests
@@ -105,11 +108,46 @@ python.exe -X utf8 development\agent-evaluation\agent_eval.py recover --attempt-
 
 state root 保存准备好的源码、资产、资格、attempt 和不可变收据；work root 只保存可重建工作区。两者必须互不包含，也不得与项目仓库或安装 Codex 根重叠。`.codex/`、`.agents/skills/` 和 `.agentbase/` 投影被排除于候选 patch。
 
+## 依赖环境复用
+
+SWE、EVO SWE、oracle 和独立 Verifier 共用 `dependency_workspace.py`，在 `<work-root>/dependency-workspaces` 保留已准备的工作区。键包含固定题目配置、源码 base、setup/cleanup、工具链及当前 Node/npm 或 Python 的文件身份与版本；更换模型、规则或 skill 不重新安装题目依赖。环境保持原路径，避免移动 Python venv、pnpm 链接和带路径的运行文件。
+
+改变隐式依赖准备语义时同步该 owner 的缓存协议版本，不能让旧缓存代替新准备；同一题目固定输入下，改变组合提示词、EVO 评分公式或仅刷新运行时资格不清空已准备依赖。
+
+同一环境只租给一个运行。并发或候选尚未释放时，使用另一个独立环境；结束后先保存当次证据，再恢复源码并归还，不删除已安装依赖，也不在空闲 checkout 中遗留候选修改或隐藏测试。首次使用某个输入和所需并发容量时才建立 checkout、安装依赖，后续不复制整个 `node_modules`、venv 或工程。新建时指定 `--retain-workspace` 继续使用原来的一次性工作区，不加入复用池；恢复中明确保留的既有环境也不归还。
+
+复用前恢复固定源码及 Git 配置，移除上一轮非依赖产物，核对 setup 产物的文件内容、类型、模式和链接目标，并重新计算原 `dependency_identity`。`npm ls` 漏报直接依赖的 `resolved` 时，只按同名同版本从已计入身份的 `node_modules/.package-lock.json` 补全，不覆盖实际返回的来源。依赖中仅新增的运行缓存在复用前移除；原安装文件缺失、变化、基线清单丢失或 inventory 不一致时重新准备，不以缓存问题制造额外资格门禁。资格仍须匹配当前 framework、dependency 和 Verifier runtime，不自动运行 oracle，也不伪造旧资格。
+
+Node setup 在环境清理之后补入 `audit=false`、`fund=false`、`prefer_offline=true`，以减少确需安装时的额外工作；显式 setup 环境值优先。下载缓存与已安装环境是两层不同的复用，不能把前者当成后者。
+
+每次准备在当次 artifact root 写 `dependency-reuse.json`，记录命中与否、耗时、完整依赖身份以及首次安装的 `setup_source`；真正安装的日志仍留在其原 artifact root。`setup-progress.json` 区分安装阶段与复用完成。缓存的 `environment.json` 和 `dependency-files.json` 是可重建的工作状态，机器维护，不作为评分真源或供模型整读。只读查看：
+
+```powershell
+python.exe development/agent-evaluation/agent_eval.py dependency-cache-status --work-root C:/local/swe-work --view machine
+```
+
+历史收据、原生会话、用量、评分、补丁和日志不移动、不改写。历史收据中的 workspace 路径不承诺永久保留原内容；追溯使用冻结输入、补丁和当次证据，不能用池中后来复用的内容代替。旧任务清理必须匹配原租用 owner，不能释放或删除新任务的环境。中断且尚待恢复的租用保持占用，不凭父进程退出自动抢用；由原恢复/清理入口归还。未知或损坏的缓存登记不作为可删除资产，状态查询显示异常，不自动回收历史数据。
+
 ## 评分与证据边界
 
 Verifier 先准备独立依赖，再应用 Windows adapter、候选或 reference patch、hidden tests，执行 corpus 命令并转换报告，最后调用固定 grader。报告分别保留任务 reward、资格、覆盖、耗时、候选及子代理 token、按官方 API 单价计算的等价成本和基础设施健康；不合成整体质量分，不把 API 等价成本说成订阅实际账单。
 
 共享用量 owner 将原生 Token 完整性与价格覆盖分开：费率快照未覆盖某个模型时，仍保留该模型全部请求和用量，将相关成本及包含它的成本总量留空，并在 `api_equivalent_cost.unpriced_models` 列明模型。`usage_complete` 不因此降级，`pricing_complete` 则保持 false；不按相邻模型推定价格，已知的其他代理成本仍可单独读取。
+
+### 模型费率与 Codex 点数参考
+
+[`api_pricing_snapshot.json`](api_pricing_snapshot.json) 是标准 API 文本费率真源，由维护者按官方来源更新，`agentbase_codex.py` 读取并供 SWE/Evo 的主代理、子代理成本汇总使用。各型号来源见快照，包含 Astra 6.3/6.2、Sol 6.2/6.1 和 Terra 6.1。按逐请求输入超过 272,000 Token 时输入及缓存费率 ×2、输出 ×1.5，30 分钟缓存写入按普通输入费率 ×1.25 计算。当前收据始终给标准 API 等价成本，不自动计入 Fast、Batch、Flex 或区域加价；费率更新不改写既有不可变收据，不能将历史报告视为已按新价格重算。
+
+Windows SWE 和 Evo 按 `agents.enabled` 投影子代理能力，旧配置的 V1 回退开关不写入运行配置。Windows SWE 合并可移植开发者提示和全局规则，Evo 分开投影两者。启用 Hook 的隔离 Evo 尝试仅在候选进程设置 `CODEX_EVENT_LOGGER_SCOPE=codex-home`，日志随尝试的 `codex-runtime-home/codexRuntimeLogFile` 保留。补丁仍检查候选工作区中的所有原受检路径，不豁免同名目录。
+
+以下是供后续测试分析使用的 **Codex 点数**，与 API 美元分开维护；当前收据尚不自动计算点数。核对日期为 2026-09-23，来源：[官方 Codex 计费说明](https://learn.chatgpt.com/docs/pricing#token-rates)。
+
+| 模型 | 非缓存输入 / 百万 Token | 缓存输入 / 百万 Token | 输出 / 百万 Token |
+| --- | ---: | ---: | ---: |
+| GPT-6 Sol | 50 点 | 5 点 | 250 点 |
+| GPT-6 Luna | 2.5 点 | 0.25 点 | 12.5 点 |
+
+标准速度点数 = `(非缓存输入 × 输入单价 + 缓存输入 × 缓存单价 + 输出 × 输出单价) / 1,000,000`；缓存已含于输入，思考已含于输出，不重复相加。Codex 不另收缓存写入费，两者 Fast 点数均为标准的 **2.5 倍**；API Fast 为 **2 倍**，见 [API 价格](https://developers.openai.com/api/docs/pricing)。不要把 API 的缓存写入、长上下文或速度倍率直接套到 Codex 点数；点数估算也不等同订阅额度实际扣减。
 
 配置和资产存在只证明静态投影。真实候选行为、子代理使用、检查结果和 reward 只有对应运行收据能够证明。没有运行本地 corpus 中的真实题目时，不得把确定性基础设施测试外推为真实评测完成。
 

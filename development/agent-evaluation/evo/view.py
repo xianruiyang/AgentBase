@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Callable
 
 from .spec import EvoError
@@ -32,6 +33,64 @@ def _short(value: Any) -> Any:
     if isinstance(value, str) and len(value) == 64 and all(character in "0123456789abcdef" for character in value.lower()):
         return "machine-id-hidden"
     return value
+
+
+def _research(value: dict, count: int) -> dict:
+    if value['schema'] == 'agentbase-evo-repeat-preparation/v1':
+        return {**_base(value['schema']), 'operation': 'prepare-repeat',
+                **{key: item for key, item in value.items() if key != 'schema'}}
+    from .summary import TOKEN_FIELDS
+    jobs, omitted = _take(value['jobs'], count)
+    projected = []
+    for job in jobs:
+        row = {key: job.get(key) for key in (
+            'job', 'item', 'combination', 'replicate', 'state', 'reused_from', 'new_tokens_charged_to_study',
+            'usage_complete', 'error', 'trace_refresh_error', 'quality', 'subject_seconds',
+            'request_count', 'api_equivalent_usd', 'pricing_complete', 'final_answer_tokens',
+            'final_answer_tokenizer', 'receipt') if key in job and job.get(key) is not None}
+        row['usage'] = [job.get('usage', {}).get(key) for key in TOKEN_FIELDS]
+        agents, hidden = _take(job.get('agents', []), count)
+        row['agents'] = [[a['agent'], a.get('role'), a.get('models'),
+                          [a.get('usage', {}).get(key) for key in TOKEN_FIELDS],
+                          a.get('request_count'), a.get('api_equivalent_usd'), a.get('usage_complete'),
+                          a.get('trace', {}).get('tool_calls'), a.get('trace', {}).get('commands')] for a in agents]
+        if hidden:
+            row['omitted_agents'] = hidden
+        models, hidden = _take(job.get('models', []), count)
+        row['models'] = [[m.get('model'), [m.get('usage', {}).get(key) for key in TOKEN_FIELDS],
+                          m.get('request_count'), m.get('api_equivalent_usd')] for m in models]
+        if hidden:
+            row['omitted_models'] = hidden
+        trace = job.get('trace')
+        if trace:
+            row['trace'] = {key: item for key, item in trace.items() if key != 'note'}
+            row['trace']['failures'], hidden = _take(trace.get('failures', []), count)
+            if hidden:
+                row['trace']['omitted_failures'] = hidden
+        projected.append(row)
+    # Error strings may contain machine identities from underlying owners.
+    # Keep the complete strings in --output/--view machine for programs.
+    result = {**_base(value['schema']), 'operation': 'summary', 'study': value['study'],
+              'job_count': value['job_count'], 'jobs': projected, 'omitted_jobs': omitted,
+              'summary_seconds': value['summary_seconds'], 'model_invoked': False,
+              'accounting': value['accounting'],
+              'usage_columns': list(TOKEN_FIELDS),
+              'agent_columns': ['agent', 'role', 'models', 'usage', 'requests', 'api_usd', 'usage_complete', 'tools', 'commands'],
+              'model_columns': ['model', 'usage', 'requests', 'api_usd']}
+    if value.get('study_scores'):
+        scores = _scores(value['study_scores'], min(count, 3))
+        result['study_scores'] = scores['score_lines']
+        result['omitted_study_metrics'] = scores['metric_count'] - len(scores['score_lines'])
+        result['score_scope'] = 'whole study; --job only filters execution details; use results for all metrics'
+    def safe(item):
+        if isinstance(item, str):
+            return re.sub(r'\b[0-9a-fA-F]{40,}\b|\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b', '<machine-id>', item)
+        if isinstance(item, list):
+            return [safe(child) for child in item]
+        if isinstance(item, dict):
+            return {key: safe(child) for key, child in item.items()}
+        return item
+    return safe(result)
 
 
 def _take(values: list[Any], count: int) -> tuple[list[Any], int]:
@@ -80,6 +139,24 @@ def _resources(value: dict[str, Any], count: int) -> dict[str, Any]:
     if omitted:
         result["omitted"] = {"volumes": omitted}
     return result
+
+
+def _runtime_cache(value: dict[str, Any], count: int) -> dict[str, Any]:
+    # The cache owner reports physical storage and the bytes reclaimable by
+    # this operation.  Keep the model projection aligned with that contract;
+    # duplicate_bytes was an older field and is not emitted by the owner.
+    return {**_base(value['schema']), 'operation': value.get('operation'),
+            'candidate_count': value.get('candidate_count'), 'file_count': value.get('file_count'),
+            'bytes': value.get('bytes'),
+            'physical_bytes': value.get('physical_bytes', value.get('bytes', 0)),
+            'reclaimed_bytes': value.get('reclaimed_bytes', value.get('reclaimable_bytes', 0)),
+            'compression_saved_bytes': value.get('compression_saved_bytes', 0),
+            'compression_errors': len(value.get('compression_errors', [])),
+            'unique_files': value.get('unique_files'),
+            'protected_count': len(value.get('protected', [])),
+            'omitted_protected': max(0, len(value.get('protected', [])) - count),
+            'operations': value.get('operations'), 'applied': value.get('applied'),
+            'recovery': RECOVERY}
 
 
 def _scores(value: dict[str, Any], count: int) -> dict[str, Any]:
@@ -281,6 +358,7 @@ def _small_result(value: dict[str, Any], kind: str) -> dict[str, Any]:
 
 PROJECTORS: dict[str, Callable[[dict[str, Any], int], dict[str, Any]]] = {
     "agentbase-evo-resources/v1": _resources,
+    "agentbase-evo-runtime-cache/v1": _runtime_cache,
     "agentbase-evo-plan/v1": _plan,
     "agentbase-evo-status/v1": _status,
     "agentbase-evo-scores/v1": _scores,
@@ -298,6 +376,8 @@ PROJECTORS: dict[str, Callable[[dict[str, Any], int], dict[str, Any]]] = {
 
 
 def project_model(value: dict[str, Any], *, items: int = 20) -> dict[str, Any]:
+    if value.get('schema') in {'agentbase-evo-repeat-preparation/v1', 'agentbase-evo-summary/v1'}:
+        return _research(value, items)
     if isinstance(value, dict) and value.get('schema') == 'agentbase-evo-skill-cache/v1':
         versions = value.get('versions', [])[:items]
         return {**_base(value['schema']), 'operation': value.get('operation', 'skill-cache-status'),
@@ -311,8 +391,29 @@ def project_model(value: dict[str, Any], *, items: int = 20) -> dict[str, Any]:
                 'version': value.get('version'), 'removed': value.get('removed')}
     if isinstance(value, dict) and value.get('schema') == 'agentbase-evo-code-reading-import/v1':
         return {**_base(value['schema']), 'operation': 'code-reading-import',
-                **{key: value.get(key) for key in ('output', 'id', 'item_count', 'required_locations',
-                                                   'queued', 'executed')}}
+                **{key: value[key] for key in ('output', 'id', 'item_count', 'required_locations', 'evidence_units',
+                                               'queued', 'executed') if key in value}}
+    if value.get('schema') in {'agentbase-evo-mixed-evidence-import/v1', 'agentbase.evo-mixed-evidence-oracle/v1'}:
+        operation = 'mixed-evidence-import' if value['schema'].endswith('import/v1') else 'mixed-evidence-oracle'
+        return {**_base(value['schema']), 'operation': operation,
+                **{key: value[key] for key in ('id', 'item', 'item_count', 'environment_count', 'asset_bytes',
+                    'queued', 'evidence_units', 'reference_evidence_passed', 'empty_required_found',
+                    'owned_process_stopped', 'native_handoff_verified', 'model_invoked') if key in value}}
+    if value.get('schema') == 'agentbase.evo-mixed-evidence-score/v1':
+        return {**_base(value['schema']), 'operation': 'mixed-evidence-score',
+                **{key: value[key] for key in ('valid', 'passed', 'format_error', 'position_score', 'reward',
+                    'required_found', 'required_total', 'critical_missing', 'extra_positions', 'invalid_count',
+                    'duplicate_positions', 'review_required', 'behavior_observed', 'write_attempts', 'handoff',
+                    'model_invoked') if key in value},
+                'incomplete_units': [row['id'] for row in value.get('units', []) if not row['covered']][:items],
+                'omitted_units': max(0, len(value.get('units', [])) - items)}
+    if isinstance(value, dict) and value.get('schema') in ('agentbase.evo-code-reading-score/v2', 'agentbase.evo-code-reading-score/v3'):
+        return {**_base(value['schema']), 'operation': 'code-reading-score',
+                **{key: value[key] for key in ('item', 'catalog_version', 'valid', 'passed', 'format_error',
+                    'position_score', 'reward', 'required_found', 'required_total', 'critical_missing',
+                    'weighted_coverage', 'extra_lines', 'invalid_count', 'duplicate_lines', 'penalties',
+                    'analysis_score', 'analysis_status', 'model_invoked') if key in value},
+                'incomplete_units': [row['id'] for row in value.get('units', []) if not row['complete']][:items]}
     if isinstance(value, dict) and value.get('schema') == 'agentbase-evo-swe-import/v1':
         return {**_base(value['schema']), 'operation': 'swe-import',
                 **{key: value.get(key) for key in ('output', 'id', 'item_count', 'queued', 'executed')},

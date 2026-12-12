@@ -154,12 +154,26 @@ class EvoCodeReadingTests(unittest.TestCase):
         self.assertIn('with a tree string and an explanation string', prompts['path-tree-v1'])
         self.assertIn('with a files array', prompts['file-notes-v1'])
 
-    def _check_transport(self, answer_format: str) -> None:
+    def test_v2_catalog_uses_range_grader_through_real_queue(self) -> None:
+        source = json.loads(self.source.read_text(encoding='utf-8'))
+        source['schema'] = 'agentbase.code-reading-source/v2'
+        del source['items'][0]['required_locations']
+        source['items'][0]['position_rubric'] = {'schema': 'agentbase.code-location-rubric/v1', 'units': [
+            {'id': 'definition', 'weight': 1, 'critical': True, 'alternatives': [
+                {'core': [{'path': 'src/value.py', 'start_line': 1, 'end_line': 2}], 'context': []}]}]}
+        self.source.write_text(json.dumps(source), encoding='utf-8')
+        self._check_transport('flat-v1', positions=True)
+
+    def _check_transport(self, answer_format: str, *, positions: bool = False) -> None:
         catalog = self._catalog()
         spec_path, spec = self._spec(catalog)
+        if positions:
+            for name, kind in (('quality.position_score', 'number'), ('quality.critical_missing', 'integer')):
+                spec['fields'].append({'id': name, 'type': kind, 'unit': 'count', 'grain': 'attempt', 'source': 'range grader'})
+                spec['evaluations']['observations'].append(name)
         if answer_format != 'flat-v1':
             spec['runtime']['code_reading']['answer_format'] = answer_format
-            spec_path.write_text(json.dumps(spec), encoding='utf-8')
+        spec_path.write_text(json.dumps(spec), encoding='utf-8')
         state, work, codex = self.root / 'state', self.root / 'work', self.root / 'codex'
         codex.mkdir(); (codex / 'auth.json').write_text('{}', encoding='utf-8')
         store = Store(state); store.initialize(concurrency=1, model_capacity=1, max_disk_mb=64, min_free_mb=1)
@@ -180,6 +194,9 @@ class EvoCodeReadingTests(unittest.TestCase):
             answer = {'locations': [
                 {'path': 'src/value.py'}, {'path': 'src/value.py', 'line': 1},
                 {'path': 'src/value.py', 'start_line': 1, 'end_line': 2}]}
+            if positions:
+                # Separate positions cover the complete definition without exact tuple matching.
+                answer = {'locations': [{'path': 'src/value.py', 'line': 1}, {'path': 'src/value.py', 'line': 2}]}
             if answer_format == 'file-groups-v1':
                 answer = {'files': [{'path': 'src/value.py', 'at': ['file', '1', '1-2']}]}
             elif answer_format == 'file-notes-v1':
@@ -198,7 +215,10 @@ class EvoCodeReadingTests(unittest.TestCase):
             status = run(store, study=study, installed_codex_root=codex)
         self.assertEqual(status['counts'], {'completed': 1})
         facts = artifacts(store, study)
-        self.assertEqual(facts['rows'][0]['values']['quality.required_found'], 3)
+        self.assertEqual(facts['rows'][0]['values']['quality.required_found'], 1 if positions else 3)
+        if positions:
+            self.assertEqual(facts['rows'][0]['values']['quality.position_score'], 100)
+            self.assertEqual(facts['rows'][0]['values']['quality.critical_missing'], 0)
         self.assertEqual(facts['rows'][0]['values']['quality.extra_locations'], 0)
         self.assertTrue(facts['rows'][0]['values']['quality.passed'])
         self.assertEqual(facts['rows'][0]['values']['quality.reward'], 1)

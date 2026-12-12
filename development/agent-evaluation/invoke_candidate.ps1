@@ -116,6 +116,9 @@ function Invoke-AgentBaseBoundedProcess {
     $startInfo.StandardOutputEncoding = $utf8NoBom
     $startInfo.StandardErrorEncoding = $utf8NoBom
     $startInfo.Environment['CODEX_HOME'] = $CodexHome
+    if ($EnableHooks -and $CodexHome -eq $expectedEvoRuntimeRoot -and $CodexHome -ne $resolvedCodexRoot) {
+        $startInfo.Environment['CODEX_EVENT_LOGGER_SCOPE'] = 'codex-home'
+    }
     $startInfo.Environment['CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED'] = '1'
     if (-not [string]::IsNullOrWhiteSpace($RuntimeBin)) {
         $currentPath = [string]$startInfo.Environment['PATH']

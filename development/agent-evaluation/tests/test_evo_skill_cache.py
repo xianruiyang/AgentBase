@@ -19,7 +19,7 @@ PROJECT_ROOT = EVALUATION_ROOT.parents[1]
 if str(EVALUATION_ROOT) not in sys.path:
     sys.path.insert(0, str(EVALUATION_ROOT))
 
-from evo.skill_cache import CACHE_SCHEMA, SkillCache, _bundle_identity, _manage, payload_manifest
+from evo.skill_cache import CACHE_SCHEMA, SkillCache, _bundle_identity, _manage, payload_manifest, projection_lock
 from evo.env_pool import EnvironmentPool
 from evo.swe_adapter import cleanup_job
 from evo.cli import main
@@ -27,6 +27,26 @@ import agentbase_codex
 
 
 class EvoSkillCacheTests(unittest.TestCase):
+    def test_projection_scan_waits_until_namespace_replacement_finishes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            names = state / 'names.json'; names.write_text('["old"]', encoding='utf-8')
+            entered, release = threading.Event(), threading.Event()
+            def replace():
+                with projection_lock(state, wait_seconds=5):
+                    names.write_text('[]', encoding='utf-8')
+                    entered.set(); release.wait(3)
+                    names.write_text('["new"]', encoding='utf-8')
+            def scan():
+                with projection_lock(state, wait_seconds=5):
+                    return json.loads(names.read_text(encoding='utf-8'))
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                writer = pool.submit(replace); self.assertTrue(entered.wait(2))
+                reader = pool.submit(scan)
+                time.sleep(.2); self.assertFalse(reader.done())
+                release.set(); writer.result()
+                self.assertEqual(reader.result(), ['new'])
+
     def test_cache_lock_waits_for_same_bundle_instead_of_failing_the_job(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory) / 'state'; state.mkdir()

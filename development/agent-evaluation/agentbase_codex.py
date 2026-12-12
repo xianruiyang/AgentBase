@@ -134,9 +134,8 @@ def candidate_capability_contract(
     if not skill_names or not agent_profiles:
         raise EvaluationError("candidate capability surface omits skills or custom agents")
     agents = portable_config.get("agents", {})
-    features = portable_config.get("features", {})
-    if agents.get("enabled") is not True or features.get("multi_agent") is not True:
-        raise EvaluationError("portable candidate config must enable custom agents and multi-agent")
+    if agents.get("enabled") is not True:
+        raise EvaluationError("portable candidate config must enable custom agents")
     shell_policy_descriptor, _ = _resolved_shell_environment_policy()
     surface = candidate_surface_identity(root)
     return {
@@ -524,11 +523,13 @@ def stage_candidate_codex_projection(
     config["approval_policy"] = "never"
     config["sandbox_mode"] = "danger-full-access"
     config["web_search"] = "disabled"
-    config["developer_instructions"] = developer_instructions
+    config["developer_instructions"] = "\n\n".join(
+        part for part in (config.get("developer_instructions", "").rstrip(), developer_instructions) if part
+    )
     config.setdefault("agents", {})["enabled"] = True
     features = config.setdefault("features", {})
     features["hooks"] = False
-    features["multi_agent"] = True
+    features.pop("multi_agent", None)
     shell_policy_descriptor, shell_policy = _resolved_shell_environment_policy()
     config["shell_environment_policy"] = {
         key: shell_policy[key]
@@ -786,6 +787,8 @@ def stage_codex_component_projection(
     config["sandbox_mode"] = "danger-full-access"
     agents_config = config.setdefault("agents", {})
     features = config.setdefault("features", {})
+    # Older frozen recipes may contain the retired V1 fallback flag.
+    features.pop("multi_agent", None)
     if hooks_by_event:
         configured_hooks = config["features"].get("hooks")
         if configured_hooks is False:
@@ -804,11 +807,10 @@ def stage_codex_component_projection(
                 raise PreconditionError(
                     "selected agents.max_concurrent_threads_per_session conflicts with single-root max_agents=1"
                 )
-            if features.get("multi_agent") is True:
-                raise PreconditionError("selected features.multi_agent=true conflicts with single-root max_agents=1")
+            if features.get("multi_agent_v2") is True:
+                raise PreconditionError("features.multi_agent_v2=true conflicts with single-root max_agents=1")
             agents["max_concurrent_threads_per_session"] = 1
             agents["enabled"] = False
-            features["multi_agent"] = False
         else:
             child_capacity = max_agents - 1
             if configured_enabled is False:
@@ -818,13 +820,10 @@ def stage_codex_component_projection(
                     "selected agents.max_concurrent_threads_per_session="
                     f"{configured} conflicts with reserved root-plus-descendant max_agents={max_agents}"
                 )
-            if features.get("multi_agent") is False:
-                raise PreconditionError("selected features.multi_agent=false conflicts with max_agents greater than one")
             agents["max_concurrent_threads_per_session"] = child_capacity
             agents["enabled"] = True
-            features["multi_agent"] = True
     else:
-        agents_config["enabled"] = True
+        agents_config.setdefault("enabled", True)
 
     pending_path.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(pending_path, {"schema": "agentbase.evo-codex-projection-pending/v1",
@@ -1807,6 +1806,7 @@ def candidate_agent_usage_receipt(
     before: Mapping[str, Mapping[str, Any]],
     root_thread_id: str,
     root_usage: Mapping[str, Any],
+    allow_native_root_usage: bool = False,
 ) -> dict[str, Any]:
     """Aggregate exact cumulative usage for the fresh root thread and every descendant."""
 
@@ -1842,7 +1842,20 @@ def candidate_agent_usage_receipt(
     root = by_thread.get(root_thread_id)
     if root is None:
         raise EvaluationError("Codex candidate root thread is absent from persisted rollouts")
-    expected_root_usage = _nonnegative_token_usage(root_usage, context="root_usage")
+    root_usage_source = "exec-jsonl-cross-checked-with-native-rollout"
+    try:
+        expected_root_usage = _nonnegative_token_usage(root_usage, context="root_usage")
+    except EvaluationError:
+        if not allow_native_root_usage or not root["usage_complete"]:
+            raise
+        # Interrupted exec streams can omit the final usage envelope. Preserve
+        # any observed values and require the native turn to have terminated.
+        for field in CODEX_USAGE_FIELDS:
+            value = root_usage.get(field)
+            if value is not None and (type(value) is not int or value != root["usage"][field]):
+                raise EvaluationError("partial exec root usage disagrees with persisted native usage")
+        expected_root_usage = root["usage"]
+        root_usage_source = "terminated-native-rollout-exec-usage-incomplete"
     if root["usage"] != expected_root_usage:
         raise EvaluationError("persisted root usage disagrees with codex exec JSONL usage")
 
@@ -1924,6 +1937,7 @@ def candidate_agent_usage_receipt(
         "schema": CODEX_AGENT_USAGE_SCHEMA,
         "scope": "root-and-descendant-threads",
         "root_thread_id": root_thread_id,
+        "root_usage_source": root_usage_source,
         "thread_count": len(ordered_records),
         "subagent_thread_count": len(ordered_records) - 1,
         "usage_complete": usage_complete,
@@ -1955,10 +1969,14 @@ def finalize_candidate_agent_usage(
         before=before,
         root_thread_id=root_thread_id,
         root_usage=root_usage,
+        allow_native_root_usage=(result.get("status") == "failed"
+                                 and result.get("root_usage_complete") is False
+                                 and result.get("exit_code") not in (None, 0)),
     )
     result.update(
         {
             "usage_scope": receipt["scope"],
+            "root_usage_source": receipt["root_usage_source"],
             "usage_complete": receipt["usage_complete"],
             "usage": receipt["usage"],
             "subagent_usage": receipt["subagent_usage"],

@@ -141,6 +141,27 @@ def _manage(project_root: Path, action: str, path: Path, *, target: Path | None 
         raise EvoError('skill cache lifecycle owner returned invalid JSON') from exc
 
 
+@contextmanager
+def projection_lock(state_root: Path, *, cancel_check=None, wait_seconds: int = 120):
+    """Keep disk scans and workspace projection mutations out of each other's transient state."""
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        lock = CaseLock(state_root, 'evo-projection-lifecycle')
+        try:
+            lock.__enter__()
+            break
+        except EvaluationError as exc:
+            if cancel_check is not None and cancel_check():
+                raise EvoError('cancelled while waiting for workspace projection') from exc
+            if time.monotonic() >= deadline:
+                raise EvoError('timed out waiting for workspace projection') from exc
+            time.sleep(.1)
+    try:
+        yield
+    finally:
+        lock.__exit__(None, None, None)
+
+
 class SkillCache:
     def __init__(self, project_root: Path, state_root: Path, *, cancel_check=None, wait_seconds: int = 120):
         self.project_root = project_root.resolve()
@@ -334,7 +355,10 @@ class SkillCache:
             raise EvoError('workspace skill projection contains duplicate managed names')
         actual = {path.name: path for path in root.iterdir()} if root.is_dir() else {}
         if set(actual) != set(expected):
-            raise EvoError('workspace skill projection contains an unregistered entry')
+            extra = sorted(set(actual) - set(expected))
+            missing = sorted(set(expected) - set(actual))
+            raise EvoError('workspace skill projection contains an unregistered entry; '
+                           f'extra={extra!r}; missing={missing!r}')
         validated_versions = set()
         for name, reference in expected.items():
             bound_link, bound_target, _registry = self._reference_binding(reference)

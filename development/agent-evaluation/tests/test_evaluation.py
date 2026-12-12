@@ -328,7 +328,8 @@ class CandidateRuntimeTests(unittest.TestCase):
             path_shim.parent.mkdir()
             path_shim.write_bytes(b"shim placeholder")
             with (
-                mock.patch.dict(os.environ, {"LOCALAPPDATA": str(local_app_data)}),
+                # Restoring os.environ in place drops empty Git settings on Windows.
+                mock.patch.object(os, "environ", {**os.environ, "LOCALAPPDATA": str(local_app_data)}),
                 mock.patch.object(agentbase_codex.shutil, "which", return_value=str(path_shim)),
             ):
                 resolved = agentbase_codex._resolve_application(("rg.exe", "rg"))
@@ -407,10 +408,10 @@ class CandidateRuntimeTests(unittest.TestCase):
         self.assertEqual(receipt["threads"][1]["agent_role"], "experiment")
         self.assertTrue(receipt["api_equivalent_cost"]["complete"])
         self.assertEqual(receipt["api_equivalent_cost"]["request_count"], 2)
-        self.assertEqual(receipt["api_equivalent_cost"]["root_usd_nanos"], 866000)
+        self.assertEqual(receipt["api_equivalent_cost"]["root_usd_nanos"], 1232500)
         self.assertEqual(receipt["api_equivalent_cost"]["subagent_usd_nanos"], 24650)
-        self.assertEqual(receipt["api_equivalent_cost"]["total_usd_nanos"], 890650)
-        self.assertEqual(receipt["api_equivalent_cost"]["total_usd"], "0.000890650")
+        self.assertEqual(receipt["api_equivalent_cost"]["total_usd_nanos"], 1257150)
+        self.assertEqual(receipt["api_equivalent_cost"]["total_usd"], "0.001257150")
 
     def test_unpriced_models_preserve_complete_root_and_child_usage(self) -> None:
         usage = {"total_tokens": 130, "input_tokens": 100, "cached_input_tokens": 40,
@@ -482,7 +483,7 @@ class CandidateRuntimeTests(unittest.TestCase):
                 root_usage=cumulative,
             )
         self.assertEqual(receipt["api_equivalent_cost"]["long_context_request_count"], 0)
-        self.assertEqual(receipt["api_equivalent_cost"]["total_usd_nanos"], 1200400000)
+        self.assertEqual(receipt["api_equivalent_cost"]["total_usd_nanos"], 1500600000)
 
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory) / "home"
@@ -677,7 +678,7 @@ class CandidateRuntimeTests(unittest.TestCase):
         )
 
     def test_deterministic_gate_disables_model_invocation(self) -> None:
-        with mock.patch.dict(os.environ, {"AGENTBASE_AGENT_EVALUATOR_DISABLED": "1"}):
+        with mock.patch.object(os, "environ", {**os.environ, "AGENTBASE_AGENT_EVALUATOR_DISABLED": "1"}):
             with self.assertRaisesRegex(evaluation_core.EvaluationError, "disabled"):
                 agentbase_codex.invoke_candidate(
                     project_root=PROJECT_ROOT,
@@ -772,10 +773,13 @@ class CandidateRuntimeTests(unittest.TestCase):
             self.assertEqual(config["approval_policy"], "never")
             self.assertEqual(config["web_search"], "disabled")
             self.assertFalse(config["features"]["hooks"])
-            self.assertTrue(config["features"]["multi_agent"])
+            self.assertTrue(config["agents"]["enabled"])
+            self.assertNotIn("multi_agent", config["features"])
+            portable = tomllib.loads((PROJECT_ROOT / "global" / "config.toml").read_text(encoding="utf-8"))
             self.assertEqual(
                 config["developer_instructions"],
-                (PROJECT_ROOT / "global" / "AGENTS.md").read_text(encoding="utf-8"),
+                portable["developer_instructions"].rstrip() + "\n\n"
+                + (PROJECT_ROOT / "global" / "AGENTS.md").read_text(encoding="utf-8"),
             )
             self.assertTrue((workspace / ".codex" / "agents" / "evidence.toml").is_file())
             self.assertEqual(
@@ -1674,10 +1678,18 @@ class VerifierLifecycleTests(unittest.TestCase):
                     encoding="utf-8",
                 )
 
+                (workspace / "node_modules").mkdir()
+                (workspace / "node_modules" / ".package-lock.json").write_text(
+                    json.dumps({"packages": {"node_modules/alpha": {
+                        "version": "1", "resolved": "https://example.test/alpha.tgz",
+                    }}}), encoding="utf-8",
+                )
+
             def capture(argv, *, cwd=None, **_kwargs):
                 if "ls" in argv:
                     dependencies = (
-                        {"alpha": {"version": "1"}, "beta": {"version": "2"}}
+                        {"alpha": {"version": "1", "resolved": "https://example.test/alpha.tgz"},
+                         "beta": {"version": "2"}}
                         if Path(cwd).name == "noop"
                         else {"beta": {"version": "2"}, "alpha": {"version": "1"}}
                     )

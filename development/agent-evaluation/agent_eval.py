@@ -52,7 +52,6 @@ from evaluation_core import (  # noqa: E402
     candidate_surface_identity,
     canonical_bytes,
     capture_candidate_patch,
-    create_workspace,
     default_corpus_path,
     default_project_root,
     default_state_root,
@@ -92,6 +91,7 @@ from windows_verifier import (  # noqa: E402
     prepare_dependencies,
     verify_patch,
 )
+from dependency_workspace import cache_status, create_workspace, release_workspace  # noqa: E402
 
 
 CANDIDATE_SCHEMA = "agentbase.windows-swe-candidate-result/v2"
@@ -679,12 +679,15 @@ def _cleanup_candidate_workspace(
     workspace: Path,
     *,
     retain_workspace: bool,
+    owner: str | None = None,
 ) -> dict[str, Any]:
     if retain_workspace:
         return {"retained": True, "path": str(workspace.resolve())}
     try:
         managed = require_within(work_root, workspace)
         if managed.exists():
+            if release_workspace(work_root, managed, owner=owner):
+                return {"retained": True, "removed": False, "retained_for_reuse": True}
             remove_managed_tree(work_root, managed)
         return {"retained": False, "removed": True}
     except (EvaluationError, OSError) as exc:
@@ -724,6 +727,7 @@ def command_run(args: argparse.Namespace) -> int:
                 corpus,
                 task_id,
                 f"{attempt_id}/candidate",
+                reuse=not args.retain_workspace,
             )
             attempt = update_attempt(
                 attempt_root,
@@ -831,6 +835,7 @@ def command_run(args: argparse.Namespace) -> int:
                     work_root,
                     candidate_workspace,
                     retain_workspace=args.retain_workspace,
+                    owner=f"{attempt_id}/candidate",
                 )
                 update_attempt(
                     attempt_root,
@@ -899,6 +904,7 @@ def command_run(args: argparse.Namespace) -> int:
                     work_root,
                     candidate_workspace,
                     retain_workspace=args.retain_workspace,
+                    owner=f"{attempt_id}/candidate",
                 )
                 update_attempt(
                     attempt_root,
@@ -973,6 +979,7 @@ def command_run(args: argparse.Namespace) -> int:
                 work_root,
                 candidate_workspace,
                 retain_workspace=args.retain_workspace,
+                owner=f"{attempt_id}/candidate",
             )
             update_attempt(
                 attempt_root,
@@ -995,6 +1002,7 @@ def command_run(args: argparse.Namespace) -> int:
                 work_root,
                 Path(str(workspace_value)),
                 retain_workspace=args.retain_workspace,
+                owner=f"{attempt_id}/candidate",
             )
             if workspace_value
             else None
@@ -1148,6 +1156,7 @@ def command_recover(args: argparse.Namespace) -> int:
                     work_root,
                     workspace,
                     retain_workspace=args.retain_workspace,
+                    owner=f"{args.attempt_id}/candidate",
                 )
                 update_attempt(
                     attempt_root,
@@ -1232,6 +1241,7 @@ def command_recover(args: argparse.Namespace) -> int:
                 work_root,
                 workspace,
                 retain_workspace=args.retain_workspace,
+                owner=f"{args.attempt_id}/candidate",
             )
             update_attempt(
                 attempt_root,
@@ -1889,10 +1899,23 @@ def add_selection_arguments(parser: argparse.ArgumentParser, *, task_required: b
         group.add_argument("--suite", choices=("smoke", "core", "rotation", "all"), default="smoke")
 
 
+def command_dependency_cache_status(args: argparse.Namespace) -> int:
+    result = cache_status(args.work_root)
+    entries = result["environments"]
+    print_result(result, view=args.view,
+                 human=f"Dependency environments: {len(entries)}; ready={sum(bool(row.get('ready')) for row in entries)}; leased={sum(bool(row.get('leased')) for row in entries)}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("evo", help="evaluate compositions and calculate traceable custom scores")
+
+    dependencies = subparsers.add_parser("dependency-cache-status", help="inspect reusable SWE dependency environments without installing or running anything")
+    dependencies.add_argument("--work-root", type=Path, default=default_work_root())
+    add_view_argument(dependencies)
+    dependencies.set_defaults(handler=command_dependency_cache_status)
 
     validate = subparsers.add_parser("validate", help="validate static contracts only")
     add_context_arguments(validate)
