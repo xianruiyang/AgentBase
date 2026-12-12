@@ -76,7 +76,10 @@ try {
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
     $separator = [char]0x1f
-    $releaseRustFlags = @("--remap-path-prefix=$root=.")
+    # Dependency panic locations also carry absolute paths into the executable.
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+    $cargoHome = [IO.Path]::GetFullPath($cargoHome)
+    $releaseRustFlags = @("--remap-path-prefix=$cargoHome=cargo-home", "--remap-path-prefix=$root=.")
     if ($Target -like '*-msvc') {
         $releaseRustFlags += '-C'
         $releaseRustFlags += 'link-arg=/Brepro'

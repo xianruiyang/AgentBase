@@ -16,7 +16,7 @@
 - 临时编译、目标过滤 metadata：`target/release-build/<target>/`；`-Clean`/`--clean` 只清理该受限目录。
 - 正式候选产物：`dist/srcq-<version>-<target>.*`。
 
-构建使用源码路径 remap 和 MSVC `/Brepro`，避免 PE 链接时间戳破坏相同输入的字节复现。
+构建把工作区和 Cargo 依赖缓存的绝对路径分别映射为 `.` 和 `cargo-home`，防止编译进错误位置的路径暴露本机用户名。MSVC 使用 `/Brepro` 保持相同输入的字节复现。
 
 每个目标生成：
 
