@@ -8,7 +8,8 @@
 
 ## 当前状态
 
-- 当前发行候选 `srcq 0.10.0` 支持 `srcq read --dir <目录> --glob <模式>` 唯一匹配直读，补充 Windows 通配符诊断，并为 rg 搜索增加预估、执行时限和并发保护。详见[查询网关](docs/query-gateway.md)。
+- `0.10.1` 减少目录预估、结果分页、范围读取和位置校验的重复工作。过期缓存清理失败时保留当前查询结果，续页期间保护正在使用的快照。详见[查询网关](docs/query-gateway.md)和[缓存与取回](docs/cache.md)。
+- `0.10.0` 支持 `srcq read --dir <目录> --glob <模式>` 唯一匹配直读，补充 Windows 通配符诊断，并为 rg 搜索增加预估、执行时限和并发保护。
 - `0.9.0` 新增 `srcq read` 按行范围或全文读取，默认显示原始行号，支持越过文件末尾及 UTF-8、带 BOM 的 UTF-16、GBK/CP936 文本。
 - `0.8.0` 新增 `--source-manifest` 与双向 calls bundle，并修复 incoming 调用预算、缓存过期读取及空位置选择的源码校验。
 - `0.7.0` 改进无 LSP 的 C++ 限定成员关系：统一解析常见头文件与内联实现，区分类内声明、类内/类外定义、namespace 自由函数和 `friend` 函数，支持由显式字段/参数/局部类型证明的简单成员链 incoming 候选；同时支持 UTF-8、带 BOM 的 UTF-16 和严格可解码的 GBK/CP936 源码。复杂链、模板实例化、别名和运行时分派仍保持未知。
@@ -27,8 +28,8 @@
 从 GitHub Release 下载正式版本并安装，不需要 Rust 或本仓库工作区；目标账号必须有仓库读取权限，且本机 `gh` 已完成认证：
 
 ```powershell
-gh release download srcq-v0.10.0 --repo xianruiyang/AgentBase --pattern install-srcq-release.ps1
-.\install-srcq-release.ps1 Install -Version 0.10.0
+gh release download srcq-v0.10.1 --repo xianruiyang/AgentBase --pattern install-srcq-release.ps1
+.\install-srcq-release.ps1 Install -Version 0.10.1
 & (Join-Path $env:LOCALAPPDATA 'Programs\srcq\current\srcq.exe') doctor
 ```
 

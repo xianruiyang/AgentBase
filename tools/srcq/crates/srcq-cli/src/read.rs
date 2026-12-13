@@ -1,6 +1,5 @@
 use std::ffi::OsString;
-use std::fmt::Write as FmtWrite;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -40,7 +39,7 @@ pub fn execute_glob(command: &GlobReadCommand) -> i32 {
 
 pub fn execute(command: &ReadCommand) -> i32 {
     match read_range(command) {
-        Ok(text) => match io::stdout().lock().write_all(text.as_bytes()) {
+        Ok(text) => match write_selection(command, &text, io::stdout().lock()) {
             Ok(()) => 0,
             Err(error) => {
                 eprintln!("srcq read: cannot write output: {error}");
@@ -66,29 +65,39 @@ fn validate_range(start: usize, end: usize) -> Result<(), (i32, String)> {
 
 fn read_range(command: &ReadCommand) -> Result<String, (i32, String)> {
     validate_range(command.start, command.end)?;
-    let bytes = std::fs::read(&command.path).map_err(|error| {
-        (
-            126,
-            format!("cannot read {}: {error}", command.path.display()),
-        )
-    })?;
-    let text =
-        crate::source_text::decode(&command.path, bytes).map_err(|message| (125, message))?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    // EOF naturally ends the selection. Preserve original line endings without
-    // manufacturing a final empty line or changing original line numbers.
-    let mut selected = String::new();
-    for (index, line) in text
-        .split_inclusive('\n')
-        .enumerate()
-        .skip(command.start - 1)
-        .take(command.end - command.start + 1)
-    {
-        if command.number {
-            write!(&mut selected, "{}:{line}", index + 1).expect("writing to String cannot fail");
-        } else {
-            selected.push_str(line);
-        }
+    let path = &command.path;
+    let io_error = |error| (126, format!("cannot read {}: {error}", path.display()));
+    if command.start == 1 && command.end == usize::MAX {
+        let bytes = std::fs::read(path).map_err(io_error)?;
+        return crate::source_text::decode(path, bytes).map_err(|message| (125, message));
     }
-    Ok(selected)
+    let file = std::fs::File::open(path).map_err(io_error)?;
+    crate::source_text::decode_lines(file, command.start, command.end)
+        .map_err(io_error)?
+        .ok_or_else(|| {
+            (
+                125,
+                format!(
+                    "source is not valid UTF-8, BOM-marked UTF-16, or Windows GBK text: {}",
+                    path.display()
+                ),
+            )
+        })
+}
+
+fn write_selection(command: &ReadCommand, text: &str, out: impl Write) -> io::Result<()> {
+    let text = if command.start == 1 {
+        text.strip_prefix('\u{feff}').unwrap_or(text)
+    } else {
+        text
+    };
+    let mut out = BufWriter::with_capacity(64 * 1024, out);
+    if command.number {
+        for (index, line) in text.split_inclusive('\n').enumerate() {
+            write!(out, "{}:{line}", command.start + index)?;
+        }
+    } else {
+        out.write_all(text.as_bytes())?;
+    }
+    out.flush()
 }

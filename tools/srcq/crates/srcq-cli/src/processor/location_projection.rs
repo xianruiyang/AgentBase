@@ -1,9 +1,4 @@
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, io::Write, path::Path};
 
 use serde_json::{json, Map, Value};
 use srcq_core::{
@@ -113,8 +108,8 @@ pub(super) fn execute_containing(
     output: &mut impl Write,
 ) -> Result<(), ProcessCommandError> {
     let (cache_id, cache) = location_cache(input, launch_cwd)?;
-    let mut source_cache = BTreeMap::new();
-    verified_source(&cache, file, &mut source_cache)?;
+    // Validate before selection, including an eventual empty result.
+    let mut source = verified_source(&cache, file)?;
     let target = normalized_file(file);
     let position = Position::new(line, column);
     let mut candidates = Vec::new();
@@ -147,24 +142,30 @@ pub(super) fn execute_containing(
         })
         .cloned()
         .collect();
+    source.index_lines(selected.iter());
     let mut results = Vec::new();
     let mut model_lines = Vec::new();
+    let mut read = cache.ordered_reader()?;
     for selected in &selected {
-        let text = verify_cached_location(&cache, selected, &mut source_cache)?;
-        model_lines.push(format!(
-            "{}:{}",
-            selected.file.replace('\\', "/"),
-            selected.range.compact()
-        ));
-        if options.include_text {
-            model_lines.push(text.trim_end_matches(['\r', '\n']).to_owned());
+        let native = read(selected.id)?;
+        let text = verify_cached_location(&source, selected, &native)?;
+        if options.output_format == OutputFormat::Model {
+            model_lines.push(format!(
+                "{}:{}",
+                selected.file.replace('\\', "/"),
+                selected.range.compact()
+            ));
+            if options.include_text {
+                model_lines.push(text.trim_end_matches(['\r', '\n']).to_owned());
+            }
+            continue;
         }
         let mut result = Map::new();
         result.insert("ordinal".to_owned(), Value::from(selected.id));
         result.insert("file".to_owned(), Value::String(selected.file.clone()));
         result.insert("range".to_owned(), selected.range.to_value());
         if options.include_text {
-            result.insert("text".to_owned(), Value::String(text));
+            result.insert("text".to_owned(), Value::String(text.to_owned()));
         }
         results.push(Value::Object(result));
     }
@@ -200,7 +201,8 @@ pub(super) fn execute_grouped_locations(
 ) -> Result<(), ProcessCommandError> {
     let (cache_id, cache) = location_cache(input, launch_cwd)?;
     let target = file.map(normalized_file);
-    let mut locations = Vec::new();
+    let mut page = Vec::new();
+    let mut total = 0;
     let mut unprojectable = 0_u64;
     for record in cache.iter_records()? {
         let record = record?;
@@ -218,28 +220,39 @@ pub(super) fn execute_grouped_locations(
             unprojectable = unprojectable.saturating_add(1);
             continue;
         };
-        locations.push(CachedLocation {
+        total += 1;
+        if total <= offset || page.len() >= limit {
+            continue;
+        }
+        page.push(CachedLocation {
             id: record.id,
             file: record_file.to_owned(),
             range,
         });
     }
-    let total = locations.len();
-    let page: Vec<CachedLocation> = locations.into_iter().skip(offset).take(limit).collect();
-    let mut source_cache = BTreeMap::new();
+    let mut groups: Vec<Vec<&CachedLocation>> = Vec::new();
+    let mut group_index = BTreeMap::new();
     for location in &page {
-        verify_cached_location(&cache, location, &mut source_cache)?;
+        let index = group_index
+            .entry(normalized_file(&location.file))
+            .or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+        groups[*index].push(location);
     }
-    let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
-    let mut group_index: BTreeMap<String, usize> = BTreeMap::new();
-    for location in &page {
-        let key = normalized_file(&location.file);
-        if let Some(index) = group_index.get(&key).copied() {
-            grouped[index].1.push(location.range.compact());
-        } else {
-            group_index.insert(key, grouped.len());
-            grouped.push((location.file.clone(), vec![location.range.compact()]));
+    let mut read = cache.page_reader(page.iter().map(|location| location.id))?;
+    let mut grouped = Vec::with_capacity(groups.len());
+    for group in groups {
+        let file = &group[0].file;
+        let mut source = verified_source(&cache, file)?;
+        source.index_lines(group.iter().copied());
+        let mut ranges = Vec::with_capacity(group.len());
+        for location in group {
+            verify_cached_location(&source, location, &read(location.id)?)?;
+            ranges.push(location.range.compact());
         }
+        grouped.push((file.clone(), ranges));
     }
     let shown = page.len();
     let has_more = offset.saturating_add(shown) < total;
@@ -344,12 +357,11 @@ fn indexed_range(record: &CacheIndexRecord) -> Result<SourceRange, ProcessComman
         })
 }
 
-fn verify_cached_location(
-    cache: &VerifiedCache,
+fn verify_cached_location<'a>(
+    source: &VerifiedSource,
     location: &CachedLocation,
-    source_cache: &mut BTreeMap<String, Vec<u8>>,
-) -> Result<String, ProcessCommandError> {
-    let native = cache.result(location.id)?;
+    native: &'a Value,
+) -> Result<&'a str, ProcessCommandError> {
     let native_file = native.get("file").and_then(Value::as_str).ok_or_else(|| {
         ProcessError::InvalidArgument(format!("cache result {} has no source file", location.id))
     })?;
@@ -377,7 +389,6 @@ fn verify_cached_location(
         ))
         .into());
     }
-    let source = verified_source(cache, native_file, source_cache)?;
     let current = source_slice(source, native_range).map_err(|_| {
         ProcessError::InvalidArgument(format!(
             "cached source for {native_file:?} changed; rerun ast-grep before reusing locations"
@@ -389,89 +400,85 @@ fn verify_cached_location(
         ))
         .into());
     }
-    Ok(text.to_owned())
+    Ok(text)
 }
 
-fn verified_source<'a>(
+struct VerifiedSource {
+    bytes: Vec<u8>,
+    // Only the line boundaries referenced by this group, including EOF.
+    lines: BTreeMap<u64, (usize, usize)>,
+}
+
+fn verified_source(
     cache: &VerifiedCache,
     file: &str,
-    source_cache: &'a mut BTreeMap<String, Vec<u8>>,
-) -> Result<&'a [u8], ProcessCommandError> {
-    let key = normalized_file(file);
-    if !source_cache.contains_key(&key) {
-        let expected = cache.source_fingerprint(file).ok_or_else(|| {
-            ProcessError::InvalidArgument(format!(
-                "cache has no pre-execution fingerprint for {file:?}; rerun srcq exec with --cache on --fingerprint-file"
-            ))
-        })?;
-        let cwd = cache
-            .metadata()
-            .get("cwd")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                ProcessError::InvalidArgument("cache metadata cwd is missing".to_owned())
-            })?;
-        let actual = srcq_core::cache::SourceFingerprint::capture(Path::new(cwd), Path::new(file))?;
-        if &actual != expected {
-            return Err(ProcessError::InvalidArgument(format!(
-                "cached source for {file:?} changed; rerun ast-grep before reusing locations"
-            ))
-            .into());
-        }
-        let path = resolve_cache_source(cache, file)?;
-        source_cache.insert(key.clone(), fs::read(path).map_err(ProcessError::Input)?);
-    }
-    source_cache.get(&key).map(Vec::as_slice).ok_or_else(|| {
-        ProcessError::InvalidArgument("source cache lookup failed".to_owned()).into()
-    })
-}
-
-fn resolve_cache_source(cache: &VerifiedCache, file: &str) -> Result<PathBuf, ProcessCommandError> {
+) -> Result<VerifiedSource, ProcessCommandError> {
+    let expected = cache.source_fingerprint(file).ok_or_else(|| {
+        ProcessError::InvalidArgument(format!(
+            "cache has no pre-execution fingerprint for {file:?}; rerun srcq exec with --cache on --fingerprint-file"
+        ))
+    })?;
     let cwd = cache
         .metadata()
         .get("cwd")
         .and_then(Value::as_str)
         .ok_or_else(|| ProcessError::InvalidArgument("cache metadata cwd is missing".to_owned()))?;
-    let canonical_cwd = fs::canonicalize(cwd).map_err(ProcessError::Input)?;
-    let native = PathBuf::from(file.replace('/', "\\"));
-    let candidate = if native.is_absolute() {
-        native
-    } else {
-        canonical_cwd.join(native)
-    };
-    let canonical = fs::canonicalize(candidate).map_err(ProcessError::Input)?;
-    if !canonical.starts_with(&canonical_cwd) {
+    let (actual, bytes) =
+        srcq_core::cache::SourceFingerprint::capture_with_bytes(Path::new(cwd), Path::new(file))?;
+    if &actual != expected {
         return Err(ProcessError::InvalidArgument(format!(
-            "cached source path {file:?} resolves outside its workspace"
+            "cached source for {file:?} changed; rerun ast-grep before reusing locations"
         ))
         .into());
     }
-    Ok(canonical)
+    Ok(VerifiedSource {
+        bytes,
+        lines: BTreeMap::new(),
+    })
 }
 
-fn source_slice(source: &[u8], range: SourceRange) -> Result<&[u8], ProcessCommandError> {
-    let mut starts = vec![0_usize];
-    for (index, byte) in source.iter().enumerate() {
-        if *byte == b'\n' {
-            starts.push(index.saturating_add(1));
+impl VerifiedSource {
+    fn index_lines<'a>(&mut self, locations: impl Iterator<Item = &'a CachedLocation>) {
+        let mut wanted: Vec<u64> = locations
+            .flat_map(|location| [location.range.start.line, location.range.end.line])
+            .collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        if wanted.is_empty() {
+            return;
+        }
+        let bytes = &self.bytes;
+        let mut start = 0;
+        let mut wanted = wanted.into_iter().peekable();
+        for (number, end) in bytes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, byte)| (*byte == b'\n').then_some(index + 1))
+            .chain(std::iter::once(bytes.len()))
+            .enumerate()
+        {
+            if wanted.peek().copied() == Some(number as u64) {
+                self.lines.insert(number as u64, (start, end));
+                wanted.next();
+                if wanted.peek().is_none() {
+                    break;
+                }
+            }
+            start = end;
         }
     }
+}
+
+fn source_slice(source: &VerifiedSource, range: SourceRange) -> Result<&[u8], ProcessCommandError> {
     let offset = |position: Position| -> Result<usize, ProcessCommandError> {
-        let line = usize::try_from(position.line).map_err(|_| {
-            ProcessError::InvalidArgument("source position line is too large".to_owned())
-        })?;
         let column = usize::try_from(position.column).map_err(|_| {
             ProcessError::InvalidArgument("source position column is too large".to_owned())
         })?;
-        let start = *starts.get(line).ok_or_else(|| {
+        let &(start, end) = source.lines.get(&position.line).ok_or_else(|| {
             ProcessError::InvalidArgument(
                 "cached source line is outside the current file".to_owned(),
             )
         })?;
-        let end = starts
-            .get(line.saturating_add(1))
-            .copied()
-            .unwrap_or(source.len());
         let value = start
             .checked_add(column)
             .ok_or_else(|| ProcessError::InvalidArgument("source position overflow".to_owned()))?;
@@ -485,13 +492,13 @@ fn source_slice(source: &[u8], range: SourceRange) -> Result<&[u8], ProcessComma
     };
     let start = offset(range.start)?;
     let end = offset(range.end)?;
-    if start > end || end > source.len() {
+    if start > end || end > source.bytes.len() {
         return Err(ProcessError::InvalidArgument(
             "cached source range is invalid for the current file".to_owned(),
         )
         .into());
     }
-    Ok(&source[start..end])
+    Ok(&source.bytes[start..end])
 }
 
 fn normalized_file(value: &str) -> String {

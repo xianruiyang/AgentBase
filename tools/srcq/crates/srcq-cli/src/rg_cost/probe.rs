@@ -16,7 +16,12 @@ const TIME: Duration = Duration::from_millis(50);
 const ENTRIES: u64 = 4096;
 const DIRECTORIES: u64 = 64;
 const EXTENDED_TIME: Duration = Duration::from_millis(350);
-const EXTENDED_ENTRIES: u64 = 16_384;
+// Allow up to one filtered entry per candidate, still under the same
+// single-thread time and directory ceilings. A file listing needs 59,751
+// candidates to prove refusal, so a fixed 16K limit could never get there.
+fn extended_entries(stop_at_files: u64) -> u64 {
+    stop_at_files.saturating_mul(2).clamp(16_384, 120_000)
+}
 const EXTENDED_DIRECTORIES: u64 = 96;
 const DEPTH: usize = 32;
 const IGNORE_BYTES: u64 = 64 * 1024;
@@ -53,7 +58,7 @@ struct Options {
     types: Types,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Rules {
     rg: Vec<Gitignore>,
     dot: Vec<Gitignore>,
@@ -201,7 +206,7 @@ pub(super) fn probe(
         },
         extension: Some(Limits {
             time: EXTENDED_TIME.min(remaining),
-            entries: EXTENDED_ENTRIES,
+            entries: extended_entries(stop_at_files),
             directories: EXTENDED_DIRECTORIES,
         }),
         result: Probe {
@@ -232,18 +237,35 @@ pub(super) fn probe(
         };
         // Overlapping roots and duplicate native arguments do not establish an
         // additive selected-file lower bound. Do not silently double count.
-        let overlap = roots.iter().any(|root| {
-            root.components()
+        let mut keys = std::collections::BTreeSet::new();
+        let mut overlap = false;
+        for root in &roots {
+            if !state.check_time() {
+                break;
+            }
+            // Terminate each key at a component boundary so a parent and its
+            // first descendant sort together, even with a sibling like "a-b".
+            let key = root
+                .components()
+                .collect::<PathBuf>()
+                .to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_lowercase()
+                + "\\";
+            if root
+                .components()
                 .any(|c| c == std::path::Component::ParentDir)
-        }) || roots.iter().enumerate().any(|(i, a)| {
-            roots.iter().skip(i + 1).any(|b| {
-                let a = a.to_string_lossy().replace('/', "\\").to_lowercase();
-                let b = b.to_string_lossy().replace('/', "\\").to_lowercase();
-                a == b
-                    || a.starts_with(&(b.trim_end_matches('\\').to_owned() + "\\"))
-                    || b.starts_with(&(a.trim_end_matches('\\').to_owned() + "\\"))
-            })
-        });
+                || !keys.insert(key)
+            {
+                overlap = true;
+                break;
+            }
+        }
+        overlap |= keys
+            .iter()
+            .zip(keys.iter().skip(1))
+            .any(|(a, b)| b.starts_with(a));
         if overlap {
             state.unknown();
         } else {
@@ -251,10 +273,21 @@ pub(super) fn probe(
                 if !state.check_time() {
                     break;
                 }
-                match ancestors(&mut state, &root, &options) {
-                    Ok(rules) => visit(&mut state, &root, 0, true, rules, &options, None),
-                    Err(()) => break,
-                }
+                let Ok(metadata) = fs::symlink_metadata(&root) else {
+                    state.unknown();
+                    break;
+                };
+                // Explicit files bypass ignore rules in rg. Avoid walking
+                // ancestors (including worktree .git indirection) for them.
+                let mut rules = if metadata.is_dir() && !reparse(&metadata) {
+                    let Ok(rules) = ancestors(&mut state, &root, &options) else {
+                        break;
+                    };
+                    rules
+                } else {
+                    Rules::default()
+                };
+                visit(&mut state, &root, 0, true, &mut rules, &options, metadata);
                 if state.result.kind != Kind::Exact {
                     break;
                 }
@@ -438,9 +471,9 @@ fn visit(
     path: &Path,
     depth: usize,
     explicit: bool,
-    mut rules: Rules,
+    rules: &mut Rules,
     options: &Options,
-    known_metadata: Option<fs::Metadata>,
+    metadata: fs::Metadata,
 ) {
     if !state.check_time() {
         return;
@@ -452,18 +485,8 @@ fn visit(
         state.lower();
         return;
     }
-    let metadata = match known_metadata
-        .map(Ok)
-        .unwrap_or_else(|| fs::symlink_metadata(path))
-    {
-        Ok(metadata) => metadata,
-        Err(_) => {
-            state.unknown();
-            return;
-        }
-    };
     let directory = metadata.is_dir();
-    if !explicit && !selected(path, &metadata, &rules, options) {
+    if !explicit && !selected(path, &metadata, rules, options) {
         return;
     }
     if reparse(&metadata) {
@@ -493,6 +516,20 @@ fn visit(
     if depth >= options.depth {
         return;
     }
+    let lengths = (rules.rg.len(), rules.dot.len(), rules.git.len());
+    visit_directory(state, path, depth, rules, options);
+    rules.rg.truncate(lengths.0);
+    rules.dot.truncate(lengths.1);
+    rules.git.truncate(lengths.2);
+}
+
+fn visit_directory(
+    state: &mut State,
+    path: &Path,
+    depth: usize,
+    rules: &mut Rules,
+    options: &Options,
+) {
     if !options.no_ignore {
         if path.join(".git").exists() {
             // A nested repository changes git parent precedence. Conservatively
@@ -558,9 +595,9 @@ fn visit(
             &entry.path(),
             depth + 1,
             false,
-            rules.clone(),
+            rules,
             options,
-            Some(metadata),
+            metadata,
         );
         if state.result.kind != Kind::Exact {
             return;
@@ -570,8 +607,12 @@ fn visit(
 
 fn options(cwd: &Path, args: &[OsString]) -> Option<Options> {
     let mut overrides = OverrideBuilder::new(cwd);
-    let mut types = TypesBuilder::new();
-    types.add_defaults();
+    let mut types = None;
+    let types_builder = || {
+        let mut builder = TypesBuilder::new();
+        builder.add_defaults();
+        builder
+    };
     let mut result = Options {
         hidden: false,
         no_ignore: false,
@@ -638,16 +679,19 @@ fn options(cwd: &Path, args: &[OsString]) -> Option<Options> {
                     overrides.add(value?).ok()?;
                 }
                 "--type" => {
-                    types.select(value?);
+                    types.get_or_insert_with(types_builder).select(value?);
                 }
                 "--type-not" => {
-                    types.negate(value?);
+                    types.get_or_insert_with(types_builder).negate(value?);
                 }
                 "--type-add" => {
-                    types.add_def(value?).ok()?;
+                    types
+                        .get_or_insert_with(types_builder)
+                        .add_def(value?)
+                        .ok()?;
                 }
                 "--type-clear" => {
-                    types.clear(value?);
+                    types.get_or_insert_with(types_builder).clear(value?);
                 }
                 "--max-depth" => result.depth = value?.parse().ok()?,
                 "--max-filesize" => result.max_size = size(value?)?,
@@ -667,6 +711,9 @@ fn options(cwd: &Path, args: &[OsString]) -> Option<Options> {
                 | "--ignore-case"
                 | "--case-sensitive"
                 | "--smart-case"
+                | "--vimgrep"
+                | "--column"
+                | "--no-column"
                 | "--word-regexp"
                 | "--line-regexp"
                 | "--line-number"
@@ -707,10 +754,10 @@ fn options(cwd: &Path, args: &[OsString]) -> Option<Options> {
                             overrides.add(value).ok()?;
                         }
                         't' => {
-                            types.select(value);
+                            types.get_or_insert_with(types_builder).select(value);
                         }
                         'T' => {
-                            types.negate(value);
+                            types.get_or_insert_with(types_builder).negate(value);
                         }
                         _ => (),
                     }
@@ -727,8 +774,8 @@ fn options(cwd: &Path, args: &[OsString]) -> Option<Options> {
                             result.no_ignore = true;
                         }
                     }
-                    'a' | 'F' | 'i' | 'n' | 's' | 'w' | 'x' | 'N' | 'H' | '0' | 'c' | 'l' | 'v'
-                    | 'I' | 'U' | 'o' | 'P' | 'q' => (),
+                    'a' | 'F' | 'i' | 'n' | 's' | 'S' | 'w' | 'x' | 'N' | 'H' | '0' | 'c' | 'l'
+                    | 'v' | 'I' | 'U' | 'o' | 'P' | 'q' => (),
                     _ => return None,
                 }
             }
@@ -736,7 +783,9 @@ fn options(cwd: &Path, args: &[OsString]) -> Option<Options> {
         index += 1;
     }
     result.overrides = overrides.build().ok()?;
-    result.types = types.build().ok()?;
+    if let Some(types) = types {
+        result.types = types.build().ok()?;
+    }
     Some(result)
 }
 
@@ -805,8 +854,57 @@ mod tests {
         if root.join(".git").is_dir() {
             rules.repo = Some(root.to_path_buf());
         }
-        visit(&mut state, root, 0, true, rules, &options, None);
+        visit(
+            &mut state,
+            root,
+            0,
+            true,
+            &mut rules,
+            &options,
+            fs::symlink_metadata(root).expect("root metadata"),
+        );
         state.result
+    }
+
+    #[test]
+    fn supported_options_and_explicit_files_use_the_same_bounded_probe() {
+        use srcq_core::process::RgResources;
+        let fixture = tempfile::tempdir().expect("isolated root");
+        let root = fixture.path();
+        // Worktree indirection is intentionally unknown for directories, but
+        // is irrelevant for an explicit input file.
+        fs::write(root.join(".git"), "gitdir: elsewhere").expect("worktree");
+        write(root, "file.txt", 10);
+        for option in ["-nS", "--smart-case", "--vimgrep", "--column"] {
+            let args = ["--no-config", option, "pattern", "file.txt"].map(OsString::from);
+            let (false, effective, roots, false) = RgResources::cost_input(&args).expect("args")
+            else {
+                panic!("expected filesystem search")
+            };
+            let result = probe(root, &effective, &roots, Duration::from_secs(1), 100);
+            assert_eq!(result.kind, Kind::Exact, "{option}");
+            assert_eq!((result.files, result.bytes, result.directories), (1, 10, 0));
+        }
+        for listing in [false, true] {
+            let threshold = super::super::first_over_limit(listing);
+            assert!(extended_entries(threshold) >= threshold * 2);
+        }
+    }
+
+    #[test]
+    fn nested_ignore_rules_do_not_escape_to_siblings() {
+        let fixture = tempfile::tempdir().expect("root");
+        for name in ["a", "b"] {
+            write(fixture.path(), &format!("{name}/a.txt"), 1);
+            write(fixture.path(), &format!("{name}/b.txt"), 1);
+            fs::write(
+                fixture.path().join(name).join(".ignore"),
+                format!("{name}.txt\n"),
+            )
+            .expect("ignore");
+        }
+        let result = run(fixture.path(), &[], ENTRIES);
+        assert_eq!((result.kind, result.files), (Kind::Exact, 2));
     }
 
     #[test]

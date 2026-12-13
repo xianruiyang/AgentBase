@@ -195,6 +195,7 @@ fn cold_query_saves_observed_scope_while_full_scan_slots_are_busy() {
         }
         let probed_before_release = path.is_file();
         let native_query_waited = !pending.is_finished() && !fixture.history().exists();
+        thread::sleep(Duration::from_millis(150));
         drop(full_scan_locks);
         (
             pending.join().expect("query worker"),
@@ -215,6 +216,13 @@ fn cold_query_saves_observed_scope_while_full_scan_slots_are_busy() {
     assert_eq!(fixture.calls(), 1);
     let value: Value = serde_json::from_slice(&fs::read(path).expect("cold directory probe"))
         .expect("machine-only probe facts");
+    let learned: Value =
+        serde_json::from_slice(&fs::read(fixture.history()).expect("scan history"))
+            .expect("scan timing");
+    let entry = &learned["entries"][0];
+    assert!(entry["queue_seconds"].as_f64().expect("queue") >= 0.1);
+    assert!(entry["seconds"].as_f64().expect("scan") > 0.0);
+    assert!(entry["wrapper_seconds"].is_number());
     assert_eq!(value["schema"], "srcq.rg-scope-probe/v3");
     assert_eq!(value["kind"], "exact");
     assert_eq!(value["observed"]["files"], 1);

@@ -117,6 +117,14 @@ fn main() -> io::Result<()> {
         process::exit(exit_flag(&args));
     }
 
+    if env::var_os("SRCQ_FIXTURE_FD_LARGE").is_some() {
+        let mut stdout = io::BufWriter::new(io::stdout().lock());
+        for id in 0..12_000 {
+            write!(stdout, "{id:080}\0")?;
+        }
+        stdout.flush()?;
+        process::exit(0);
+    }
     if let Ok(protocol) = env::var("SRCQ_FIXTURE_RG_PROTOCOL") {
         if protocol == "files-error" {
             io::stdout().write_all(b"candidate.txt\0")?;

@@ -17,6 +17,8 @@ tests/                 契约、集成、协议与压力测试
 scripts/               release、安装和安装生命周期测试
 ```
 
+开发和测试构建保留工作区源码调试信息，省去外部依赖的调试符号，减少多个 Windows 测试程序重复生成的 PDB。调试依赖内部时可临时使用 `cargo --config 'profile.dev.package."*".debug=true' test`。发行构建不受影响。
+
 常规门禁：
 
 ```powershell

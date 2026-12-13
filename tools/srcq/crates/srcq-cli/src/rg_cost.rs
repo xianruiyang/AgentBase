@@ -12,8 +12,8 @@ use std::{
 use fs2::FileExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use srcq_core::process::RgResources;
 pub(crate) use srcq_core::process::RG_SCAN_TIMEOUT as SCAN_TIMEOUT;
+use srcq_core::process::{RgResources, RgTiming};
 
 mod probe;
 
@@ -57,21 +57,30 @@ impl Plan {
         }
     }
 
-    /// Call only after a complete native 0/1 execution. Time is the real
-    /// end-to-end execution (including resource queueing), excluding preflight.
-    /// Canceled/truncated/replayed captures must not be submitted as observations.
+    #[cfg(test)]
     pub(crate) fn record(&self, elapsed: Duration, native_exit: i32) {
+        self.record_timing(
+            RgTiming {
+                queue: Duration::ZERO,
+                scan: elapsed,
+            },
+            elapsed,
+            native_exit,
+        );
+    }
+
+    /// Only the supervised native run predicts scan cost. Other timings are diagnostics.
+    pub(crate) fn record_timing(&self, timing: RgTiming, total: Duration, native_exit: i32) {
         if !matches!(native_exit, 0 | 1) {
             return;
         }
         let Some(observation) = &self.observation else {
             return;
         };
-        let seconds = elapsed.as_secs_f64();
-        if !seconds.is_finite() || seconds <= 0.0 {
+        if timing.scan.is_zero() {
             return;
         }
-        let _ = save(observation, seconds);
+        let _ = save(observation, timing, total);
     }
 }
 
@@ -200,9 +209,8 @@ fn preflight_at(engine: &Path, cwd: &Path, args: &[OsString], cache: Option<Path
         return Plan::plain(Estimate::Unknown);
     };
     let mut identity = Sha256::new();
-    // Estimates recorded before reserving the estimate lane used a different
-    // native thread/scan budget on smaller hosts.
-    identity.update(b"srcq.rg-budget/v2");
+    // Older samples included queueing and output work in the scan prediction.
+    identity.update(b"srcq.rg-budget/v3");
     hash_path(&mut identity, engine);
     hash_path(&mut identity, cwd);
     if metadata_identity(&mut identity, engine).is_none() {
@@ -348,7 +356,7 @@ fn valid_entry(entry: &Value, observation: &Observation, time: u64) -> bool {
         && entry.get("files_mode").and_then(Value::as_bool) == Some(observation.files_mode)
 }
 
-fn save(observation: &Observation, seconds: f64) -> std::io::Result<()> {
+fn save(observation: &Observation, timing: RgTiming, total: Duration) -> std::io::Result<()> {
     fs::create_dir_all(&observation.cache)?;
     // Prediction never waits for another process. OS release also handles a crash.
     let lock = OpenOptions::new()
@@ -366,7 +374,9 @@ fn save(observation: &Observation, seconds: f64) -> std::io::Result<()> {
     });
     entries.push(json!({
         "key": observation.key, "scope": observation.scope, "recorded": time,
-        "seconds": seconds,
+        "seconds": timing.scan.as_secs_f64(),
+        "queue_seconds": timing.queue.as_secs_f64(),
+        "wrapper_seconds": total.saturating_sub(timing.queue).saturating_sub(timing.scan).as_secs_f64(),
         "files_mode": observation.files_mode,
     }));
     entries.sort_by_key(|entry| entry.get("recorded").and_then(Value::as_u64).unwrap_or(0));
@@ -434,6 +444,23 @@ mod tests {
             )
             .expect("history fixture");
         }
+    }
+
+    #[test]
+    fn queue_and_output_time_do_not_predict_native_scan_cost() {
+        let fixture = Fixture::new();
+        fixture.plan().record_timing(
+            RgTiming {
+                queue: Duration::from_secs(59),
+                scan: Duration::from_secs(2),
+            },
+            Duration::from_secs(72),
+            0,
+        );
+        assert_eq!(fixture.plan().estimate, Estimate::Seconds(2.0));
+        let history = read_history(&fixture.cache);
+        assert_eq!(history[0]["queue_seconds"], 59.0);
+        assert_eq!(history[0]["wrapper_seconds"], 11.0);
     }
 
     #[test]

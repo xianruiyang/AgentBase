@@ -257,6 +257,9 @@ impl RgResources {
                         | "--ignore-case"
                         | "--case-sensitive"
                         | "--smart-case"
+                        | "--vimgrep"
+                        | "--column"
+                        | "--no-column"
                         | "--word-regexp"
                         | "--line-regexp"
                         | "--line-number"
@@ -314,7 +317,7 @@ impl RgResources {
                 }
             } else if arg.starts_with('-') && arg != "-" {
                 for (offset, flag) in arg[1..].char_indices() {
-                    if !"aFinswxnNHh0clLvIjegtTuABCmMEUoPq".contains(flag) {
+                    if !"aFinsSwxnNHh0clLvIjegtTuABCmMEUoPq".contains(flag) {
                         return None;
                     }
                     if SHORT_VALUES.contains(flag) {

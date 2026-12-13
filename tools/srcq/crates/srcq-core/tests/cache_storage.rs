@@ -352,6 +352,14 @@ fn invalid_spans_ids_and_pointer_indexes_cannot_commit() {
         .open_verified(&committed.cache_id, now + Duration::from_secs(1))
         .expect("verified array");
     assert_eq!(verified.result(1).expect("array result"), array[1]);
+    assert_eq!(
+        verified
+            .iter_values()
+            .expect("values")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("array"),
+        array.as_array().expect("native array").clone()
+    );
 }
 
 #[test]
@@ -374,6 +382,10 @@ fn json_value_and_sarif_indexes_match_the_native_source_contract() {
     let value_cache = value_staging
         .commit(CacheProcess::completed(0), now)
         .expect("value commit");
+    let value_reader = store
+        .open_verified(&value_cache.cache_id, now)
+        .expect("verify JSON value");
+    assert_eq!(value_reader.result(0).expect("single value"), parsed.value);
     assert_eq!(
         fs::read(value_cache.path.join("native.json")).expect("native JSON"),
         raw_value
@@ -481,6 +493,13 @@ fn verified_get_query_touch_and_remove_use_the_committed_source() {
     assert_eq!(verified.source_format(), SourceFormat::JsonLines);
     assert_eq!(verified.record_count(), 3);
     assert_eq!(verified.result(1).expect("result one")["text"], "second");
+    {
+        let mut page = verified.page_reader([0, 1, 2]).expect("interleaved page");
+        for (id, text) in [(0, "first"), (2, "third"), (1, "second")] {
+            assert_eq!(page(id).expect("grouped read")["text"], text);
+        }
+        assert!(page(0).is_err());
+    }
     assert_eq!(verified.field(2, "/text").expect("text field"), "third");
     assert!(matches!(
         verified.field(2, "text"),
@@ -883,6 +902,25 @@ fn large_cache_index_is_iterated_without_a_resident_record_vector() {
         .try_fold(0_usize, |count, record| record.map(|_| count + 1))
         .expect("valid records");
     assert_eq!(iterated, RECORDS);
+    let mut read = verified.ordered_reader().expect("ordered reader");
+    for id in [0, 1, 4096, 48_000, 49_999] {
+        assert_eq!(read(id).expect("sparse result")["n"], id);
+    }
+    assert!(read(1).is_err());
+    let late_page = verified
+        .query(&CacheQuery {
+            offset: RECORDS - 1000,
+            limit: 1000,
+            ..CacheQuery::default()
+        })
+        .expect("late page");
+    assert!(late_page.complete);
+    assert_eq!(late_page.results.len(), 1000);
+    assert!(late_page
+        .results
+        .iter()
+        .enumerate()
+        .all(|(i, row)| row.value["n"] == RECORDS - 1000 + i));
     assert_eq!(
         verified.result((RECORDS - 1) as u64).expect("last result")["n"],
         RECORDS - 1

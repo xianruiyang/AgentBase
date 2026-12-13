@@ -155,9 +155,8 @@ fn execute_basic(
         ProcessInput::Cache(cache_id) => {
             let cache = open_cache(cache_id, launch_cwd)?;
             let mut processor = Processor::new(operation, limits);
-            for record in cache.iter_records()? {
-                let record = record?;
-                processor.push(cache.result(record.id)?, output)?;
+            for value in cache.iter_values()? {
+                processor.push(value?, output)?;
             }
             processor.finish(output)?;
         }
@@ -245,9 +244,8 @@ fn feed_input(
             let source = cache_source(cache_id, &cache)?;
             let id = source.id.clone();
             builder.add_source(source)?;
-            for record in cache.iter_records()? {
-                let record = record?;
-                builder.push_document(&id, cache.result(record.id)?)?;
+            for value in cache.iter_values()? {
+                builder.push_document(&id, value?)?;
             }
         }
     }
@@ -275,9 +273,8 @@ fn execute_to_jsonl(
         }
         ProcessInput::Cache(cache_id) => {
             let cache = open_cache(cache_id, launch_cwd)?;
-            for record in cache.iter_records()? {
-                let record = record?;
-                write_jsonl_value(&cache.result(record.id)?, output)?;
+            for value in cache.iter_values()? {
+                write_jsonl_value(&value?, output)?;
             }
             output.flush().map_err(ProcessCommandError::Output)?;
         }

@@ -128,13 +128,13 @@ impl ProcessOutput {
 }
 
 #[derive(Debug)]
-pub struct ProcessOutcome {
+pub struct ProcessOutcome<T = ProcessOutput> {
     pub native_status: ExitStatus,
     pub cancellation: Option<CancellationReport>,
-    pub output: ProcessOutput,
+    pub output: T,
 }
 
-impl ProcessOutcome {
+impl<T> ProcessOutcome<T> {
     /// Returns the wrapper-visible code while retaining the raw native status separately.
     #[must_use]
     pub fn exit_code(&self) -> i32 {
@@ -209,11 +209,28 @@ pub fn run_rg(mut request: ProcessRequest) -> Result<ProcessOutcome, ProcessErro
 pub fn run_rg_passthrough(
     program: &Path,
     cwd: &Path,
-    mut args: Vec<OsString>,
+    args: Vec<OsString>,
     timeout: Option<Duration>,
 ) -> Result<ExitStatus, ProcessError> {
+    run_rg_passthrough_timed(program, cwd, args, timeout).map(|(status, _)| status)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RgTiming {
+    pub queue: Duration,
+    pub scan: Duration,
+}
+
+pub fn run_rg_passthrough_timed(
+    program: &Path,
+    cwd: &Path,
+    mut args: Vec<OsString>,
+    timeout: Option<Duration>,
+) -> Result<(ExitStatus, RgTiming), ProcessError> {
     let cancellation = CancellationToken::new();
+    let queued = Instant::now();
     let _resources = RgResources::acquire(&mut args, &StdinMode::Inherit, &cancellation, None)?;
+    let queue = queued.elapsed();
     let mut command = Command::new(program);
     command
         .args(args)
@@ -221,7 +238,8 @@ pub fn run_rg_passthrough(
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    let deadline = timeout.map(|duration| (Instant::now() + duration, duration));
+    let started = Instant::now();
+    let deadline = timeout.map(|duration| (started + duration, duration));
     let mut child =
         ChildGuard::new(
             spawn_group(&mut command).map_err(|source| ProcessError::Spawn {
@@ -237,7 +255,13 @@ pub fn run_rg_passthrough(
         deadline,
         None,
     )?;
-    Ok(status)
+    Ok((
+        status,
+        RgTiming {
+            queue,
+            scan: started.elapsed(),
+        },
+    ))
 }
 
 pub fn run(request: ProcessRequest) -> Result<ProcessOutcome, ProcessError> {
@@ -247,7 +271,68 @@ pub fn run(request: ProcessRequest) -> Result<ProcessOutcome, ProcessError> {
         .map_err(ProcessError::Staging)?;
     let stdout = NamedTempFile::new_in(directory.path()).map_err(ProcessError::Staging)?;
     let stderr = NamedTempFile::new_in(directory.path()).map_err(ProcessError::Staging)?;
+    let outcome = run_with_sinks(
+        request,
+        stdout.reopen().map_err(ProcessError::Staging)?,
+        stderr.reopen().map_err(ProcessError::Staging)?,
+    )?;
+    let ((out, stdout_bytes), (err, stderr_bytes)) = outcome.output;
+    out.sync_all()
+        .and_then(|()| err.sync_all())
+        .map_err(ProcessError::Staging)?;
+    Ok(ProcessOutcome {
+        native_status: outcome.native_status,
+        cancellation: outcome.cancellation,
+        output: ProcessOutput {
+            _directory: directory,
+            stdout,
+            stderr,
+            stdout_bytes,
+            stderr_bytes,
+        },
+    })
+}
 
+/// Bounded query consumers need the bytes themselves, not temporary files.
+#[derive(Debug)]
+pub struct CapturedBytes {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+pub fn run_buffered(
+    mut request: ProcessRequest,
+    stdout_limit: u64,
+    stderr_limit: u64,
+) -> Result<ProcessOutcome<CapturedBytes>, ProcessError> {
+    request.max_stdout_bytes = Some(
+        request
+            .max_stdout_bytes
+            .unwrap_or(stdout_limit)
+            .min(stdout_limit),
+    );
+    request.max_stderr_bytes = Some(
+        request
+            .max_stderr_bytes
+            .unwrap_or(stderr_limit)
+            .min(stderr_limit),
+    );
+    let outcome = run_with_sinks(request, Vec::new(), Vec::new())?;
+    let ((stdout, _), (stderr, _)) = outcome.output;
+    Ok(ProcessOutcome {
+        native_status: outcome.native_status,
+        cancellation: outcome.cancellation,
+        output: CapturedBytes { stdout, stderr },
+    })
+}
+
+type Pumped<W> = ((W, u64), (W, u64));
+
+fn run_with_sinks<W: Write + Send + 'static>(
+    request: ProcessRequest,
+    stdout: W,
+    stderr: W,
+) -> Result<ProcessOutcome<Pumped<W>>, ProcessError> {
     let mut command = Command::new(&request.program);
     command
         .args(&request.args)
@@ -287,14 +372,12 @@ pub fn run(request: ProcessRequest) -> Result<ProcessOutcome, ProcessError> {
         .stderr
         .take()
         .ok_or(ProcessError::MissingPipe { stream: "stderr" })?;
-    let stdout_file = stdout.reopen().map_err(ProcessError::Staging)?;
-    let stderr_file = stderr.reopen().map_err(ProcessError::Staging)?;
 
     let (pump_errors_tx, pump_errors_rx) = mpsc::channel();
     let stdout_thread = spawn_pump(
         "stdout",
         child_stdout,
-        stdout_file,
+        stdout,
         false,
         request.max_stdout_bytes,
         pump_errors_tx.clone(),
@@ -302,7 +385,7 @@ pub fn run(request: ProcessRequest) -> Result<ProcessOutcome, ProcessError> {
     let stderr_thread = spawn_pump(
         "stderr",
         child_stderr,
-        stderr_file,
+        stderr,
         request.forward_stderr,
         request.max_stderr_bytes,
         pump_errors_tx.clone(),
@@ -335,8 +418,8 @@ pub fn run(request: ProcessRequest) -> Result<ProcessOutcome, ProcessError> {
     child.kill();
     drop(child);
 
-    let stdout_bytes = join_pump(stdout_thread, "stdout")?;
-    let stderr_bytes = join_pump(stderr_thread, "stderr")?;
+    let stdout = join_pump(stdout_thread, "stdout")?;
+    let stderr = join_pump(stderr_thread, "stderr")?;
     if let Some(thread) = stdin_thread {
         join_stdin(thread)?;
     }
@@ -352,13 +435,7 @@ pub fn run(request: ProcessRequest) -> Result<ProcessOutcome, ProcessError> {
     Ok(ProcessOutcome {
         native_status,
         cancellation,
-        output: ProcessOutput {
-            _directory: directory,
-            stdout,
-            stderr,
-            stdout_bytes,
-            stderr_bytes,
-        },
+        output: (stdout, stderr),
     })
 }
 
@@ -407,30 +484,28 @@ fn spawn_group(command: &mut Command) -> io::Result<GroupChild> {
 
 type PumpError = (&'static str, io::Error);
 
-fn spawn_pump<R>(
+fn spawn_pump<R, W>(
     name: &'static str,
     mut reader: R,
-    mut staging: File,
+    mut staging: W,
     forward_stderr: bool,
     max_bytes: Option<u64>,
     errors: mpsc::Sender<PumpError>,
-) -> Result<thread::JoinHandle<u64>, ProcessError>
+) -> Result<thread::JoinHandle<(W, u64)>, ProcessError>
 where
     R: Read + Send + 'static,
+    W: Write + Send + 'static,
 {
     thread::Builder::new()
         .name(format!("srcq-{name}-pump"))
         .spawn(move || {
-            let result = if forward_stderr {
-                copy_with_optional_stderr(&mut reader, &mut staging, true, max_bytes)
-            } else {
-                copy_with_optional_stderr(&mut reader, &mut staging, false, max_bytes)
-            };
+            let result =
+                copy_with_optional_stderr(&mut reader, &mut staging, forward_stderr, max_bytes);
             match result {
-                Ok(bytes) => bytes,
+                Ok(bytes) => (staging, bytes),
                 Err(error) => {
                     let _ = errors.send((name, error));
-                    0
+                    (staging, 0)
                 }
             }
         })
@@ -442,7 +517,7 @@ where
 
 fn copy_with_optional_stderr(
     reader: &mut impl Read,
-    staging: &mut File,
+    staging: &mut impl Write,
     forward_stderr: bool,
     max_bytes: Option<u64>,
 ) -> io::Result<u64> {
@@ -452,7 +527,6 @@ fn copy_with_optional_stderr(
         let count = reader.read(&mut buffer)?;
         if count == 0 {
             staging.flush()?;
-            staging.sync_all()?;
             return Ok(total);
         }
         let next = total + u64::try_from(count).map_err(io::Error::other)?;
@@ -600,7 +674,7 @@ fn wait_until(
     }
 }
 
-fn join_pump(thread: thread::JoinHandle<u64>, stream: &'static str) -> Result<u64, ProcessError> {
+fn join_pump<T>(thread: thread::JoinHandle<T>, stream: &'static str) -> Result<T, ProcessError> {
     thread
         .join()
         .map_err(|_| ProcessError::PumpPanic { stream })

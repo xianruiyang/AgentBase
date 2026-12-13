@@ -1356,6 +1356,53 @@ fn rg_resumes_the_same_exact_snapshot_and_selected_view() {
 }
 
 #[test]
+fn dense_match_keeps_location_offsets_and_machine_detail() {
+    let directory = fixture();
+    let local = tempfile::tempdir().expect("local app data");
+    fs::write(directory.path().join("dense.txt"), "a".repeat(512)).expect("dense line");
+    let run = |view, output| {
+        let result = srcq(directory.path(), local.path())
+            .args([
+                "query",
+                "rg",
+                "exec",
+                "--view",
+                view,
+                "--output",
+                output,
+                "--",
+                "-j1",
+                "-F",
+                "a",
+                "dense.txt",
+            ])
+            .output()
+            .expect("dense query");
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        result.stdout
+    };
+    let text = String::from_utf8(run("records", "model")).expect("text");
+    assert!(text.contains("@cut text=1"));
+    let locations = String::from_utf8(run("locations", "model")).expect("locations");
+    let offsets = (0..512)
+        .map(|i| format!("{i}-{}", i + 1))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(locations.contains(&offsets));
+    let records: Value = serde_json::from_slice(&run("records", "machine")).expect("machine");
+    let matches = records["records"][0]["submatches"]
+        .as_array()
+        .expect("submatches");
+    assert_eq!(matches.len(), 512);
+    assert_eq!(matches[511]["match"]["text"], "a");
+    assert_eq!(matches[511]["end"], 512);
+}
+
+#[test]
 fn rg_records_view_is_executable_and_keeps_content() {
     let directory = fixture();
     let local = tempfile::tempdir().expect("local app data");
@@ -1541,6 +1588,63 @@ fn semantic_views_page_their_own_result_units() {
 }
 
 #[test]
+fn locked_orphan_does_not_discard_a_new_query_or_break_paging() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let project = fixture();
+    let local = tempfile::tempdir().expect("isolated profile");
+    let handles = local.path().join("srcq/query-spool-v1/continuations");
+    fs::create_dir_all(&handles).expect("old spool");
+    let stale = handles.join("q7.json");
+    let record = serde_json::json!({
+        "schema":"sgy.query.continuation/v1","handle":"q7",
+        "payload":{"cursor":format!("q1.{}.flat.1", "b".repeat(32))}
+    });
+    fs::write(&stale, record.to_string()).expect("old handle");
+    // Allow another reader, deny deletion as a Windows file viewer can.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&stale)
+        .expect("hold");
+    let run = |args: &[&str]| {
+        let output = srcq(project.path(), local.path())
+            .args(args)
+            .output()
+            .expect("query");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (
+            String::from_utf8(output.stdout).expect("text"),
+            String::from_utf8(output.stderr).expect("stderr"),
+        )
+    };
+    let (page, warning) = run(&[
+        "query", "rg", "exec", "--limit", "1", "--", "-F", "alpha", ".",
+    ]);
+    assert!(warning.contains("cache maintenance deferred"), "{warning}");
+    assert!(page.contains("@next srcq more q8"));
+    assert!(stale.exists());
+    drop(held);
+    let second = run(&["more", "q8"]).0;
+    assert!(second.contains("alpha"));
+    let (counts, warning) = run(&[
+        "query", "rg", "exec", "--limit", "1", "--", "-c", "-F", "alpha", ".",
+    ]);
+    assert!(!warning.contains("deferred"), "{warning}");
+    assert!(!stale.exists());
+    let next = counts
+        .lines()
+        .find_map(|l| l.strip_prefix("@next srcq more "))
+        .expect("next count");
+    let last = run(&["more", next]).0;
+    assert!(!last.contains("@more"));
+    assert_ne!(counts.lines().next(), last.lines().next());
+}
+
+#[test]
 fn complete_sparse_queries_do_not_leave_unusable_snapshots() {
     let directory = fixture();
     let local = tempfile::tempdir().expect("local app data");
@@ -1672,6 +1776,70 @@ fn fd_auto_tree_is_complete_and_print0_requires_artifact() {
         .expect("print0 artifact");
     assert!(accepted.status.success());
     assert!(fs::read(artifact).expect("read artifact").contains(&0));
+}
+
+#[test]
+fn fd_long_paths_resume_above_the_legacy_metadata_bound() {
+    let directory = fixture();
+    let local = tempfile::tempdir().expect("local app data");
+    let run = |args: &[&str]| {
+        srcq(directory.path(), local.path())
+            .env("SRCQ_FIXTURE_VERSION", "fd large fixture")
+            .env("SRCQ_FIXTURE_FD_LARGE", "1")
+            .args(args)
+            .output()
+            .expect("fd fixture")
+    };
+    let first = run(&[
+        "query",
+        "fd",
+        "exec",
+        "--engine",
+        env!("CARGO_BIN_EXE_srcq-native-fixture"),
+        "--view",
+        "flat",
+        "--limit",
+        "1",
+        "--",
+        ".",
+    ]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let model = String::from_utf8(first.stdout).expect("model");
+    let handle = model
+        .lines()
+        .find_map(|line| line.strip_prefix("@next srcq more "))
+        .expect("next page");
+    let second = run(&["more", handle]);
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(String::from_utf8_lossy(&second.stdout).contains(&format!("{:080}", 1)));
+    let root = local.path().join("srcq/query-spool-v1");
+    let dir = fs::read_dir(root)
+        .expect("spool")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.join("meta.json").is_file())
+        .expect("snapshot");
+    assert!(fs::metadata(dir.join("meta.json")).expect("metadata").len() < 1024);
+    assert_eq!(
+        fs::metadata(dir.join("fd-types.bin"))
+            .expect("type table")
+            .len(),
+        12_000
+    );
+    let mut codes = fs::read(dir.join("fd-types.bin")).expect("codes");
+    codes[1] = 2;
+    fs::write(dir.join("fd-types.bin"), codes).expect("tamper frozen type");
+    let tampered = run(&["more", handle]);
+    assert_eq!(tampered.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&tampered.stderr).contains("identity mismatch"));
 }
 
 #[test]

@@ -266,9 +266,8 @@ fn write_get(
         return Err(CacheError::InvalidSelection("--field requires --result".to_owned()).into());
     }
     if cache.source_format() == SourceFormat::JsonLines {
-        for record in cache.iter_records()? {
-            let record = record?;
-            write_yaml_document(&cache.result(record.id)?, output, true)?;
+        for value in cache.iter_values()? {
+            write_yaml_document(&value?, output, true)?;
         }
         return Ok(());
     }

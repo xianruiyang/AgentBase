@@ -1,4 +1,75 @@
+use std::io::{self, BufRead, BufReader, Read, Seek};
 use std::path::Path;
+
+use encoding_rs::{DecoderResult, Encoding, GBK, UTF_16BE, UTF_16LE, UTF_8};
+
+const BLOCK: usize = 64 * 1024;
+
+/// A range still needs whole-file validation: a late byte may change the
+/// encoding or invalidate the file. Retain only the requested lines until EOF.
+pub(crate) fn decode_lines(
+    file: impl Read + Seek,
+    start: usize,
+    end: usize,
+) -> io::Result<Option<String>> {
+    let mut input = BufReader::with_capacity(BLOCK, file);
+    let encoding = match input.fill_buf()? {
+        [0xff, 0xfe, ..] => UTF_16LE,
+        [0xfe, 0xff, ..] => UTF_16BE,
+        _ => UTF_8,
+    };
+    if encoding != UTF_8 {
+        input.consume(2);
+        return select_lines(&mut input, encoding, start, end);
+    }
+    if let Some(text) = select_lines(&mut input, UTF_8, start, end)? {
+        return Ok(Some(text));
+    }
+    // Never mix a UTF-8 prefix with a GBK suffix.
+    input.rewind()?;
+    select_lines(&mut input, GBK, start, end)
+}
+
+fn select_lines(
+    input: &mut impl BufRead,
+    encoding: &'static Encoding,
+    start: usize,
+    end: usize,
+) -> io::Result<Option<String>> {
+    let mut decoder = encoding.new_decoder_without_bom_handling();
+    let mut block = String::with_capacity(BLOCK);
+    let mut selected = String::new();
+    let mut line = 1;
+    loop {
+        let bytes = input.fill_buf()?;
+        let eof = bytes.is_empty();
+        block.clear();
+        let (status, consumed) =
+            decoder.decode_to_string_without_replacement(bytes, &mut block, eof);
+        input.consume(consumed);
+        if matches!(status, DecoderResult::Malformed(..))
+            || ((encoding == UTF_8 || encoding == GBK) && block.as_bytes().contains(&0))
+        {
+            return Ok(None);
+        }
+        if line <= end {
+            for fragment in block.split_inclusive('\n') {
+                if line >= start {
+                    selected.push_str(fragment);
+                }
+                if fragment.ends_with('\n') {
+                    line += 1;
+                    if line > end {
+                        break;
+                    }
+                }
+            }
+        }
+        if eof && status == DecoderResult::InputEmpty {
+            return Ok(Some(selected));
+        }
+    }
+}
 
 /// Shared decoding contract for Windows source files. Keep UTF-8 BOM handling
 /// with the consumer so existing symbol byte offsets are unchanged.

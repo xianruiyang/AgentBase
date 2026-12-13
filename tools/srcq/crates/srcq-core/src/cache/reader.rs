@@ -240,29 +240,108 @@ impl VerifiedCache {
     }
 
     pub fn result(&self, id: u64) -> Result<Value, CacheError> {
-        if id >= self.record_count {
-            return Err(CacheError::InvalidSelection(format!(
-                "result {id} is outside the cache index"
-            )));
+        let mut read = self.ordered_reader()?;
+        read(id)
+    }
+
+    /// Read strictly increasing IDs without retaining the index or decoding skipped values.
+    pub fn ordered_reader(
+        &self,
+    ) -> Result<impl FnMut(u64) -> Result<Value, CacheError> + '_, CacheError> {
+        let mut records = self.iter_records()?;
+        let mut source = self.result_source()?;
+        Ok(move |id| {
+            if id >= self.record_count {
+                return Err(CacheError::InvalidSelection(format!(
+                    "result {id} is outside the cache index"
+                )));
+            }
+            if id < records.seen {
+                return Err(CacheError::InvalidSelection(
+                    "result IDs must be increasing".to_owned(),
+                ));
+            }
+            for record in records.by_ref() {
+                let record = record?;
+                if record.id == id {
+                    return self.read_record(&mut source, &record);
+                }
+            }
+            Err(CacheError::Verification(format!(
+                "missing index record {id}"
+            )))
+        })
+    }
+
+    /// Keep locators only for the selected page. Each requested ID may be
+    /// consumed once, in file-group order, without rescanning the index.
+    pub fn page_reader(
+        &self,
+        ids: impl IntoIterator<Item = u64>,
+    ) -> Result<impl FnMut(u64) -> Result<Value, CacheError> + '_, CacheError> {
+        let mut requested = ids.into_iter().collect::<std::collections::BTreeSet<_>>();
+        let mut page = std::collections::BTreeMap::new();
+        let mut records = self.iter_records()?;
+        while !requested.is_empty() {
+            let record = records.next().ok_or_else(|| {
+                CacheError::Verification("page contains a missing index record".to_owned())
+            })??;
+            if requested.remove(&record.id) {
+                page.insert(record.id, record);
+            }
         }
-        let position = usize::try_from(id).map_err(|error| {
-            CacheError::InvalidSelection(format!("result id is too large: {error}"))
-        })?;
-        let record = self
-            .iter_records()?
-            .nth(position)
-            .transpose()?
-            .ok_or_else(|| {
-                CacheError::InvalidSelection(format!("result {id} is outside the cache index"))
+        let mut source = self.result_source()?;
+        Ok(move |id| {
+            let record = page.remove(&id).ok_or_else(|| {
+                CacheError::InvalidSelection(format!("result {id} is not pending in this page"))
             })?;
-        if record.id != id {
-            return Err(CacheError::Verification(format!(
-                "index position {position} has unexpected id {}",
-                record.id
-            )));
+            self.read_record(&mut source, &record)
+        })
+    }
+
+    pub fn iter_values(
+        &self,
+    ) -> Result<impl Iterator<Item = Result<Value, CacheError>> + '_, CacheError> {
+        let mut source = self.result_source()?;
+        Ok(self
+            .iter_records()?
+            .map(move |record| self.read_record(&mut source, &record?)))
+    }
+
+    fn result_source(&self) -> Result<Option<JsonLinesSource>, CacheError> {
+        if self.source_format != SourceFormat::JsonLines {
+            return Ok(None);
+        }
+        let path = self.lease.source_path(self.source_format);
+        let file =
+            File::open(&path).map_err(|source| io_error("open cached result", &path, source))?;
+        Ok(Some(JsonLinesSource {
+            path,
+            input: BufReader::new(file),
+            position: 0,
+            bytes: Vec::new(),
+        }))
+    }
+
+    fn read_record(
+        &self,
+        source: &mut Option<JsonLinesSource>,
+        record: &CacheIndexRecord,
+    ) -> Result<Value, CacheError> {
+        let id = record.id;
+        if self.source_format == SourceFormat::JsonValue {
+            return self
+                .source_document
+                .clone()
+                .ok_or_else(|| CacheError::Verification("missing verified JSON value".to_owned()));
         }
         if let Some(span) = record.byte_span {
-            return read_spanned_value(&self.lease.source_path(self.source_format), span);
+            return source
+                .as_mut()
+                .ok_or_else(|| {
+                    CacheError::Verification(format!("unexpected byte span for result {id}"))
+                })?
+                .read(span);
         }
         let pointer = record.pointer.as_deref().ok_or_else(|| {
             CacheError::Verification(format!("result {id} has no source locator"))
@@ -299,6 +378,7 @@ impl VerifiedCache {
         }
         let mut total = 0_u64;
         let mut results = Vec::new();
+        let mut source = self.result_source()?;
         for record in self.iter_records()? {
             let record = record?;
             if query
@@ -321,7 +401,7 @@ impl VerifiedCache {
             }
             results.push(CachedResult {
                 id: record.id,
-                value: self.result(record.id)?,
+                value: self.read_record(&mut source, &record)?,
             });
         }
         let shown = u64::try_from(results.len())
@@ -784,24 +864,40 @@ fn read_json_document(path: &Path) -> Result<crate::codec::SourceRecord, CacheEr
     parse_single_json(&bytes).map_err(|error| CacheError::InvalidIndex(error.to_string()))
 }
 
-fn read_spanned_value(path: &Path, span: ByteSpan) -> Result<Value, CacheError> {
-    if span.is_empty() {
-        return Err(CacheError::InvalidIndex("result span is empty".to_owned()));
+struct JsonLinesSource {
+    path: PathBuf,
+    input: BufReader<File>,
+    position: u64,
+    bytes: Vec<u8>,
+}
+
+impl JsonLinesSource {
+    fn read(&mut self, span: ByteSpan) -> Result<Value, CacheError> {
+        if span.is_empty() {
+            return Err(CacheError::InvalidIndex("result span is empty".to_owned()));
+        }
+        let length = usize::try_from(span.len())
+            .map_err(|error| CacheError::InvalidIndex(error.to_string()))?;
+        self.bytes.resize(length, 0);
+        if span.start != self.position {
+            let distance = span
+                .start
+                .checked_sub(self.position)
+                .and_then(|d| i64::try_from(d).ok());
+            match distance {
+                Some(delta) => self.input.seek_relative(delta),
+                None => self.input.seek(SeekFrom::Start(span.start)).map(|_| ()),
+            }
+            .map_err(|source| io_error("seek cached result", &self.path, source))?;
+        }
+        self.input
+            .read_exact(&mut self.bytes)
+            .map_err(|source| io_error("read cached result", &self.path, source))?;
+        self.position = span.end;
+        parse_single_json(&self.bytes)
+            .map(|record| record.value)
+            .map_err(|error| CacheError::InvalidIndex(error.to_string()))
     }
-    let length =
-        usize::try_from(span.len()).map_err(|error| CacheError::InvalidIndex(error.to_string()))?;
-    let mut bytes = vec![0_u8; length];
-    let mut input =
-        File::open(path).map_err(|source| io_error("open cached result", path, source))?;
-    input
-        .seek(SeekFrom::Start(span.start))
-        .map_err(|source| io_error("seek cached result", path, source))?;
-    input
-        .read_exact(&mut bytes)
-        .map_err(|source| io_error("read cached result", path, source))?;
-    parse_single_json(&bytes)
-        .map(|record| record.value)
-        .map_err(|error| CacheError::InvalidIndex(error.to_string()))
 }
 
 fn hash_file(path: &Path, limit: u64) -> Result<(u64, String), CacheError> {

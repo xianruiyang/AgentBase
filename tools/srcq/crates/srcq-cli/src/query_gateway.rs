@@ -6,20 +6,22 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs::{self, OpenOptions},
-    io::{self, Cursor, Write},
+    io::{self, Cursor, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant, SystemTime},
 };
 
 use fs2::FileExt;
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use srcq_core::{
     codec::write_yaml_document,
     process::{
-        run, run_rg_passthrough, CancellationToken, PreparedOutput, ProcessError, ProcessRequest,
-        RgResources, StdinMode,
+        run_buffered, run_rg_passthrough_timed, CancellationToken, PreparedOutput, ProcessError,
+        ProcessRequest, RgResources, RgTiming, StdinMode,
     },
 };
 
@@ -29,6 +31,7 @@ use srcq_core::invocation::OutputFormat;
 const MAX_STDOUT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_STDERR_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SPOOL_ENTRIES: usize = 32;
+const MAX_SPOOL_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_CONTINUATION_ENTRIES: usize = 128;
 const MAX_CONTINUATION_NUMBER: u64 = 999_999;
 const CONTINUATION_SCHEMA: &str = "sgy.query.continuation/v1";
@@ -127,7 +130,7 @@ struct Captured {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     native_exit: i32,
-    elapsed: Duration,
+    timing: RgTiming,
 }
 
 #[derive(Debug)]
@@ -138,7 +141,35 @@ struct Snapshot {
     native_exit: i32,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
-    fd_types: BTreeMap<String, String>,
+    fd_types: FdTypes,
+}
+
+// v1 repeated every normalized path in meta.json. In v2 the NUL stream is
+// the only path table; each nonempty record has one frozen type byte.
+#[derive(Debug)]
+enum FdTypes {
+    Legacy(BTreeMap<String, String>),
+    Ordered(Vec<u8>),
+}
+
+const FD_KINDS: [&str; 5] = ["unknown", "file", "dir", "link", "other"];
+const FD_SNAPSHOT_SCHEMA: &str = "sgy.query.snapshot/v2";
+const LEGACY_SNAPSHOT_SCHEMA: &str = "sgy.query.snapshot/v1";
+
+impl FdTypes {
+    fn window(&self, paths: &[String], offset: usize) -> BTreeMap<String, String> {
+        paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let kind = match self {
+                    Self::Legacy(types) => types.get(path).map(String::as_str).unwrap_or("unknown"),
+                    Self::Ordered(codes) => FD_KINDS[usize::from(codes[offset + i])],
+                };
+                (path.clone(), kind.to_owned())
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug)]
@@ -163,7 +194,7 @@ pub fn execute(command: &GatewayCommand) -> i32 {
 
 pub fn execute_continuation(handle: &str) -> i32 {
     match load_continuation(handle) {
-        Ok(command) => execute(&command),
+        Ok((command, _snapshot_lease)) => execute(&command),
         Err(error) => {
             eprintln!("srcq: {error}");
             error.code
@@ -214,7 +245,7 @@ fn unique_rg_file(directory: &Path, glob: &OsStr) -> Result<PathBuf, GatewayErro
     let captured = apply_rg_cost(plan.estimate, false, |limit| {
         let started = Instant::now();
         let result = run_native(true, &engine, &cwd, args, limit)?;
-        plan.record(started.elapsed(), result.native_exit);
+        plan.record_timing(result.timing, started.elapsed(), result.native_exit);
         Ok(result)
     })?;
     write_native_stderr(&captured.stderr, false, MAX_DIAGNOSTIC_CHARS)?;
@@ -412,25 +443,17 @@ fn execute_query(command: &GatewayCommand, engine: &Path, cwd: &Path) -> Result<
         || command.snapshot.is_some()
         || command.after.is_some()
     {
-        return execute_query_inner(command, engine, cwd, None, true, &mut false);
+        return execute_query_inner(command, engine, cwd, None, true, &mut None);
     }
     let plan = rg_cost::preflight(engine, cwd, &command.native_argv);
     apply_rg_cost(plan.estimate, command.force, |scan_limit| {
         let started = Instant::now();
-        let mut replayed = false;
+        let mut timing = None;
         let allow_replay = command.force || plan.estimate != rg_cost::Estimate::ScopeLimited;
-        let result = execute_query_inner(
-            command,
-            engine,
-            cwd,
-            scan_limit,
-            allow_replay,
-            &mut replayed,
-        );
-        if !replayed {
-            if let Ok(exit) = &result {
-                plan.record(started.elapsed(), *exit);
-            }
+        let result =
+            execute_query_inner(command, engine, cwd, scan_limit, allow_replay, &mut timing);
+        if let (Some(timing), Ok(exit)) = (timing, &result) {
+            plan.record_timing(timing, started.elapsed(), *exit);
         }
         result
     })
@@ -491,7 +514,7 @@ fn execute_query_inner(
     cwd: &Path,
     scan_limit: Option<Duration>,
     allow_replay: bool,
-    replayed: &mut bool,
+    timing: &mut Option<RgTiming>,
 ) -> Result<i32, GatewayError> {
     validate_view(command.backend, &command.view)?;
     let mode = classify(command.backend, &command.native_argv);
@@ -531,6 +554,7 @@ fn execute_query_inner(
             cwd,
             &command.native_argv,
             scan_limit,
+            timing,
         );
     }
     if mode.handling == Handling::Artifact {
@@ -548,6 +572,7 @@ fn execute_query_inner(
             command.native_argv.clone(),
             scan_limit,
         )?;
+        *timing = Some(captured.timing);
         write_native_stderr(&captured.stderr, true, command.max_text_chars)?;
         let bytes = prepared
             .commit_from_reader(Cursor::new(&captured.stdout))
@@ -583,6 +608,7 @@ fn execute_query_inner(
             command.native_argv.clone(),
             scan_limit,
         )?;
+        *timing = Some(captured.timing);
         write_native_stderr(
             &captured.stderr,
             command.view == "raw" || prepared.is_some(),
@@ -613,25 +639,19 @@ fn execute_query_inner(
         return Ok(captured.native_exit);
     }
 
-    let version = native_version(engine, cwd)?
-        .lines()
-        .next()
-        .unwrap_or("unknown")
-        .to_owned();
-    let query_fingerprint =
-        query_fingerprint(command.backend, engine, cwd, &command.native_argv, &version);
     let inferred_snapshot = command.after.as_deref().map(cursor_snapshot).transpose()?;
     let requested_snapshot = command.snapshot.as_deref().or(inferred_snapshot.as_deref());
     let fresh_snapshot = requested_snapshot.is_none();
     let mut replay_limit = scan_limit;
-    let mut snapshot = if let Some(id) = requested_snapshot {
-        let loaded = load_snapshot(id)?;
-        if loaded.query_fingerprint != query_fingerprint {
+    let (mut snapshot, _read_lease) = if let Some(id) = requested_snapshot {
+        let (_, fingerprint) = snapshot_origin(command, engine, cwd)?;
+        let (loaded, lease) = load_snapshot(id)?;
+        if loaded.query_fingerprint != fingerprint {
             return Err(GatewayError::input(
                 "snapshot does not belong to the current backend/cwd/native argv",
             ));
         }
-        loaded
+        (loaded, Some(lease))
     } else {
         let injected = injected_argv(command.backend, mode, &command.native_argv);
         let effective = effective_argv(command.backend, &command.native_argv, &injected);
@@ -642,16 +662,10 @@ fn execute_query_inner(
             effective,
             scan_limit,
         )?;
-        replay_limit = scan_limit.map(|limit| limit.saturating_sub(captured.elapsed));
+        *timing = Some(captured.timing);
+        replay_limit = scan_limit.map(|limit| limit.saturating_sub(captured.timing.scan));
         write_native_stderr(&captured.stderr, false, command.max_text_chars)?;
-        create_snapshot(
-            command.backend,
-            cwd,
-            &command.native_argv,
-            query_fingerprint,
-            version,
-            captured,
-        )?
+        (create_snapshot(command, cwd, captured)?, None)
     };
     let (offset, cursor_view) =
         parse_cursor(command.after.as_deref(), &snapshot.id, &command.view)?;
@@ -706,7 +720,7 @@ fn execute_query_inner(
                     allow_replay,
                     replay_limit,
                 )? {
-                    *replayed = true;
+                    *timing = None;
                     return Ok(exit);
                 }
             }
@@ -718,12 +732,20 @@ fn execute_query_inner(
     };
     let end = offset.saturating_add(projection.displayed);
     let has_next = !projection.display_complete && end < projection.total;
-    if fresh_snapshot && (has_next || command.receipt == "full") {
+    let _publish_lease = if fresh_snapshot && (has_next || command.receipt == "full") {
+        // A complete, unpaged result has no snapshot identity to publish.
+        (snapshot.engine_version, snapshot.query_fingerprint) =
+            snapshot_origin(command, engine, cwd)?;
         ensure_snapshot_id(&mut snapshot)?;
-        persist_snapshot(&snapshot)?;
-    }
+        Some(persist_snapshot(&snapshot)?)
+    } else {
+        None
+    };
     let next = has_next.then(|| make_cursor(&snapshot.id, &projection.view, end));
-    let mut root = projection.value.as_object().cloned().unwrap_or_default();
+    let mut root = match projection.value {
+        Value::Object(root) => root,
+        _ => Map::new(),
+    };
     let result_complete = match command.backend {
         GatewayBackend::Rg => matches!(snapshot.native_exit, 0 | 1),
         GatewayBackend::Fd => snapshot.native_exit == 0,
@@ -757,9 +779,7 @@ fn execute_query_inner(
             _ => projection.total == 0,
         },
     };
-    let machine = command.output == OutputFormat::Machine
-        || command.receipt == "full"
-        || projection.view == "lossless";
+    let machine = machine_output(command, &projection.view);
     if machine {
         root.insert(
             "_sgy".to_owned(),
@@ -877,6 +897,10 @@ fn push_model_line(output: &mut String, line: &str) {
         output.push('\n');
     }
     output.push_str(line);
+}
+
+fn machine_output(command: &GatewayCommand, view: &str) -> bool {
+    command.output == OutputFormat::Machine || command.receipt == "full" || view == "lossless"
 }
 
 fn model_text_cut_count(backend: GatewayBackend, view: &str, root: &Map<String, Value>) -> usize {
@@ -1503,11 +1527,10 @@ fn run_native(
     request.stdin = StdinMode::Inherit;
     request.forward_stderr = false;
     request.cancellation = CancellationToken::new();
-    request.max_stdout_bytes = Some(MAX_STDOUT_BYTES);
-    request.max_stderr_bytes = Some(MAX_STDERR_BYTES);
     request.timeout = scan_limit;
-    let (outcome, elapsed) = (|| {
+    let (outcome, timing) = (|| {
         // Ordinary scan queueing precedes the native run budget.
+        let queued = Instant::now();
         let _resources = rg_resources
             .then(|| {
                 RgResources::acquire(
@@ -1518,22 +1541,23 @@ fn run_native(
                 )
             })
             .transpose()?;
+        let queue = queued.elapsed();
         let started = Instant::now();
-        let outcome = run(request)?;
-        Ok((outcome, started.elapsed()))
+        let outcome = run_buffered(request, MAX_STDOUT_BYTES, MAX_STDERR_BYTES)?;
+        Ok((
+            outcome,
+            RgTiming {
+                queue,
+                scan: started.elapsed(),
+            },
+        ))
     })()
     .map_err(gateway_native_error)?;
     Ok(Captured {
-        stdout: outcome
-            .output
-            .read_stdout()
-            .map_err(|error| GatewayError::io("cannot read staged stdout", error))?,
-        stderr: outcome
-            .output
-            .read_stderr()
-            .map_err(|error| GatewayError::io("cannot read staged stderr", error))?,
         native_exit: outcome.exit_code(),
-        elapsed,
+        stdout: outcome.output.stdout,
+        stderr: outcome.output.stderr,
+        timing,
     })
 }
 
@@ -1555,9 +1579,13 @@ fn execute_passthrough(
     cwd: &Path,
     args: &[OsString],
     scan_limit: Option<Duration>,
+    timing: &mut Option<RgTiming>,
 ) -> Result<i32, GatewayError> {
     let status = if backend == GatewayBackend::Rg {
-        run_rg_passthrough(engine, cwd, args.to_vec(), scan_limit).map_err(gateway_native_error)?
+        let (status, measured) = run_rg_passthrough_timed(engine, cwd, args.to_vec(), scan_limit)
+            .map_err(gateway_native_error)?;
+        *timing = Some(measured);
+        status
     } else {
         Command::new(engine)
             .args(args)
@@ -1772,7 +1800,7 @@ fn snapshot_id(
     native_exit: i32,
     stdout: &[u8],
     stderr: &[u8],
-    fd_types: &BTreeMap<String, String>,
+    fd_types: &FdTypes,
 ) -> Result<String, GatewayError> {
     let mut hasher = Sha256::new();
     hasher.update(query_fingerprint.as_bytes());
@@ -1780,36 +1808,55 @@ fn snapshot_id(
     hasher.update(native_exit.to_le_bytes());
     hasher.update(stdout);
     hasher.update(stderr);
-    hasher.update(serde_json::to_vec(fd_types).map_err(|error| {
-        GatewayError::input(format!("cannot serialize fd snapshot types: {error}"))
-    })?);
+    match fd_types {
+        FdTypes::Legacy(types) => hasher.update(serde_json::to_vec(types).map_err(|error| {
+            GatewayError::input(format!("cannot serialize fd snapshot types: {error}"))
+        })?),
+        FdTypes::Ordered(codes) => {
+            hasher.update(FD_SNAPSHOT_SCHEMA.as_bytes());
+            hasher.update((codes.len() as u64).to_le_bytes());
+            hasher.update(codes);
+        }
+    }
     Ok(format!("{:x}", hasher.finalize())[..32].to_owned())
 }
 
-fn create_snapshot(
-    backend: GatewayBackend,
+fn snapshot_origin(
+    command: &GatewayCommand,
+    engine: &Path,
     cwd: &Path,
-    native_argv: &[OsString],
-    query_fingerprint: String,
-    engine_version: String,
+) -> Result<(String, String), GatewayError> {
+    let version = native_version(engine, cwd)?
+        .lines()
+        .next()
+        .unwrap_or("unknown")
+        .to_owned();
+    let fingerprint =
+        query_fingerprint(command.backend, engine, cwd, &command.native_argv, &version);
+    Ok((version, fingerprint))
+}
+
+fn create_snapshot(
+    command: &GatewayCommand,
+    cwd: &Path,
     captured: Captured,
 ) -> Result<Snapshot, GatewayError> {
-    let fd_cwd = fd_effective_cwd(native_argv, cwd);
-    let fd_types = if backend == GatewayBackend::Fd {
-        parse_nul_paths(&captured.stdout)?
-            .into_iter()
-            .map(|path| {
-                let kind = path_type(&fd_cwd, &path).to_owned();
-                (path, kind)
-            })
-            .collect()
+    let fd_types = if command.backend == GatewayBackend::Fd
+        && (command.view != "summary" || command.receipt == "full")
+    {
+        let fd_cwd = fd_effective_cwd(&command.native_argv, cwd);
+        FdTypes::Ordered(
+            nul_paths(&captured.stdout)?
+                .map(|path| path_type_code(&fd_cwd, &normalize_path_record(path)))
+                .collect(),
+        )
     } else {
-        BTreeMap::new()
+        FdTypes::Legacy(BTreeMap::new())
     };
     Ok(Snapshot {
         id: String::new(),
-        query_fingerprint,
-        engine_version,
+        query_fingerprint: String::new(),
+        engine_version: String::new(),
         native_exit: captured.native_exit,
         stdout: captured.stdout,
         stderr: captured.stderr,
@@ -1831,7 +1878,48 @@ fn ensure_snapshot_id(snapshot: &mut Snapshot) -> Result<(), GatewayError> {
     Ok(())
 }
 
-fn persist_snapshot(snapshot: &Snapshot) -> Result<(), GatewayError> {
+// A shared metadata lock pins only this snapshot from lookup through
+// publication. Pruning checks it under the spool lock and never waits for it.
+fn pin_snapshot(directory: &Path) -> Result<fs::File, GatewayError> {
+    ensure_safe_directory(directory)?;
+    let path = directory.join("meta.json");
+    safe_snapshot_file(&path, 1024 * 1024)?;
+    let file = fs::File::open(path)
+        .map_err(|error| GatewayError::io("cannot open snapshot lease", error))?;
+    FileExt::try_lock_shared(&file)
+        .map_err(|error| GatewayError::io("cannot pin query snapshot", error))?;
+    Ok(file)
+}
+
+fn snapshot_idle(directory: &Path) -> Result<bool, GatewayError> {
+    // The caller excludes new readers until removal. Release the probe
+    // handle before removing files on Windows.
+    let path = directory.join("meta.json");
+    if matches!(path.try_exists(), Ok(false)) {
+        return Ok(true);
+    }
+    safe_snapshot_file(&path, 1024 * 1024)?;
+    let file = fs::File::open(path)
+        .map_err(|error| GatewayError::io("cannot inspect snapshot lease", error))?;
+    match FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(true),
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Ok(false)
+        }
+        Err(error) => Err(GatewayError::io("cannot inspect snapshot lease", error)),
+    }
+}
+
+fn maintenance(result: Result<(), GatewayError>) {
+    if let Err(error) = result {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "srcq: cache maintenance deferred: {error}"
+        );
+    }
+}
+
+fn persist_snapshot(snapshot: &Snapshot) -> Result<fs::File, GatewayError> {
     if snapshot.id.is_empty() {
         return Err(GatewayError::input(
             "query snapshot identity was not finalized before persistence",
@@ -1844,14 +1932,29 @@ fn persist_snapshot(snapshot: &Snapshot) -> Result<(), GatewayError> {
     let id = &snapshot.id;
     let directory = root.join(id);
     if !directory.exists() {
-        let nonce = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let staging = root.join(format!(".{id}.{}.{nonce}", std::process::id()));
-        fs::create_dir(&staging)
+        // Staging is private. Hashing and writing large captures should not
+        // serialize unrelated readers or other publishers.
+        FileExt::unlock(&lock)
+            .map_err(|error| GatewayError::io("cannot release query spool", error))?;
+        let staged = tempfile::Builder::new()
+            .prefix(".snapshot-")
+            .tempdir_in(&root)
             .map_err(|error| GatewayError::io("cannot stage query snapshot", error))?;
-        let metadata = json!({"schema":"sgy.query.snapshot/v1","id":id,"query_fingerprint":snapshot.query_fingerprint,"engine_version":snapshot.engine_version,"native_exit":snapshot.native_exit,"stdout_sha256":sha256_hex(&snapshot.stdout),"stderr_sha256":sha256_hex(&snapshot.stderr),"fd_types":&snapshot.fd_types});
+        let staging = staged.path();
+        let mut metadata = json!({
+            "schema": LEGACY_SNAPSHOT_SCHEMA, "id": id,
+            "query_fingerprint": snapshot.query_fingerprint,
+            "engine_version": snapshot.engine_version, "native_exit": snapshot.native_exit,
+            "stdout_sha256": sha256_hex(&snapshot.stdout), "stderr_sha256": sha256_hex(&snapshot.stderr),
+        });
+        match &snapshot.fd_types {
+            FdTypes::Legacy(types) => metadata["fd_types"] = json!(types),
+            FdTypes::Ordered(codes) => {
+                metadata["schema"] = Value::from(FD_SNAPSHOT_SCHEMA);
+                fs::write(staging.join("fd-types.bin"), codes)
+                    .map_err(|error| GatewayError::io("cannot write fd snapshot types", error))?;
+            }
+        }
         let metadata_bytes = serde_json::to_vec(&metadata).map_err(|error| {
             GatewayError::input(format!("cannot serialize query snapshot metadata: {error}"))
         })?;
@@ -1859,46 +1962,258 @@ fn persist_snapshot(snapshot: &Snapshot) -> Result<(), GatewayError> {
             .and_then(|()| fs::write(staging.join("stderr.bin"), &snapshot.stderr))
             .and_then(|()| fs::write(staging.join("meta.json"), metadata_bytes))
             .map_err(|error| GatewayError::io("cannot write query snapshot", error))?;
-        match fs::rename(&staging, &directory) {
-            Ok(()) => {}
-            Err(_error) if directory.exists() => {
-                ensure_safe_directory(&staging)?;
-                fs::remove_dir_all(&staging).map_err(|error| {
-                    GatewayError::io("cannot discard duplicate query snapshot staging", error)
-                })?;
+        FileExt::lock_exclusive(&lock)
+            .map_err(|error| GatewayError::io("cannot lock query spool", error))?;
+        match fs::rename(staging, &directory) {
+            Ok(()) => {
+                let _ = staged.keep();
             }
+            Err(_error) if directory.exists() => ensure_safe_directory(&directory)?,
             Err(error) => return Err(GatewayError::io("cannot commit query snapshot", error)),
         }
-        prune_spool(&root)?;
+        maintenance(prune_spool(&root, id, MAX_SPOOL_BYTES, &lock));
     }
-    Ok(())
+    pin_snapshot(&directory)
 }
 
-fn prune_spool(root: &Path) -> Result<(), GatewayError> {
-    let mut entries = fs::read_dir(root)
+// Optional inventory in the existing lock file, after the legacy counter.
+// Never use it to resolve a cursor or to decide that a handle can be deleted.
+#[derive(Default, serde::Serialize, Deserialize)]
+struct SpoolHints {
+    retry_handles: bool,
+    sizes: BTreeMap<String, (SystemTime, u64)>,
+    handles: BTreeMap<String, (SystemTime, u64, String)>,
+}
+
+impl SpoolHints {
+    const LIMIT: u64 = 32 * 1024;
+    fn load(mut lock: &fs::File) -> Option<Self> {
+        let len = lock.metadata().ok()?.len();
+        if !(41..=Self::LIMIT).contains(&len) {
+            return None;
+        }
+        lock.seek(io::SeekFrom::Start(8)).ok()?;
+        let mut digest = [0; 32];
+        lock.read_exact(&mut digest).ok()?;
+        let mut bytes = vec![0; (len - 40) as usize];
+        lock.read_exact(&mut bytes).ok()?;
+        if Sha256::digest(&bytes)[..] != digest {
+            return None;
+        }
+        serde_json::from_slice(&bytes).ok()
+    }
+    fn save(&self, mut lock: &fs::File) -> io::Result<()> {
+        let bytes = serde_json::to_vec(self)?;
+        if bytes.len() as u64 + 40 > Self::LIMIT {
+            // A backlog must not turn the hint itself into an unbounded log.
+            return lock.set_len(8);
+        }
+        lock.seek(io::SeekFrom::Start(8))?;
+        lock.write_all(&Sha256::digest(&bytes))?;
+        lock.write_all(&bytes)?;
+        lock.set_len(40 + bytes.len() as u64)
+    }
+}
+
+fn snapshot_bytes(path: &Path) -> io::Result<u64> {
+    let mut size = 0_u64;
+    for entry in fs::read_dir(path)? {
+        let info = entry?.metadata()?;
+        if info.is_file() {
+            size = size.saturating_add(info.len());
+        }
+    }
+    Ok(size)
+}
+
+// Published snapshots are immutable. Rebuild missing or invalid hints from
+// real directory entries, and recheck every victim before removing it.
+fn prune_spool(
+    root: &Path,
+    published: &str,
+    budget: u64,
+    lock: &fs::File,
+) -> Result<(), GatewayError> {
+    let previous = SpoolHints::load(lock);
+    let mut sweep = previous.is_none();
+    let mut hints = previous.unwrap_or_default();
+    let mut entries = Vec::new();
+    let mut bytes = 0_u64;
+    let mut retained = BTreeSet::new();
+    let mut failure = None;
+    for entry in fs::read_dir(root)
         .map_err(|error| GatewayError::io("cannot enumerate query spool", error))?
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry.file_type().is_ok_and(|kind| kind.is_dir())
-                && valid_snapshot_id(&entry.file_name().to_string_lossy())
-        })
-        .collect::<Vec<_>>();
-    entries.sort_by_key(|entry| {
-        entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH)
-    });
-    let remove_count = entries.len().saturating_sub(MAX_SPOOL_ENTRIES);
-    for entry in entries.into_iter().take(remove_count) {
-        ensure_safe_directory(&entry.path())?;
-        fs::remove_dir_all(entry.path())
-            .map_err(|error| GatewayError::io("cannot prune query spool", error))?;
+    {
+        let entry =
+            entry.map_err(|error| GatewayError::io("cannot enumerate query spool", error))?;
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if !valid_snapshot_id(&id) {
+            continue;
+        }
+        let info = match entry.metadata() {
+            Ok(info) if info.is_dir() => info,
+            Ok(_) => continue,
+            Err(error) => {
+                failure = Some(GatewayError::io("cannot inspect cached snapshot", error));
+                continue;
+            }
+        };
+        if let Err(error) = check_directory(&info) {
+            failure = Some(error);
+            continue;
+        }
+        let modified = info.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let size = match hints.sizes.get(&id) {
+            Some(&(stamp, size)) if stamp == modified && id != published => size,
+            _ => match snapshot_bytes(&entry.path()) {
+                Ok(size) => size,
+                Err(error) => {
+                    failure = Some(GatewayError::io("cannot measure query snapshot", error));
+                    continue;
+                }
+            },
+        };
+        bytes = bytes.saturating_add(size);
+        retained.insert(id.clone());
+        hints.sizes.insert(id.clone(), (modified, size));
+        if id != published {
+            entries.push((modified, id, size));
+        }
     }
-    Ok(())
+    entries.sort_unstable();
+    for (_, id, size) in entries {
+        if retained.len() <= MAX_SPOOL_ENTRIES && bytes <= budget {
+            break;
+        }
+        let path = root.join(&id);
+        let idle = ensure_safe_directory(&path).and_then(|()| snapshot_idle(&path));
+        match idle {
+            Ok(false) => continue,
+            Err(error) => {
+                failure = Some(error);
+                continue;
+            }
+            Ok(true) => {}
+        }
+        if let Err(error) = fs::remove_dir_all(path) {
+            failure = Some(GatewayError::io("cannot prune query spool", error));
+            hints.sizes.remove(&id);
+            continue;
+        }
+        retained.remove(&id);
+        bytes = bytes.saturating_sub(size);
+        sweep = true;
+    }
+    if retained.len() > MAX_SPOOL_ENTRIES || bytes > budget {
+        failure.get_or_insert_with(|| GatewayError::input("snapshots still in use"));
+    }
+    sweep |= hints.retry_handles || hints.sizes.len() != retained.len();
+    hints.sizes.retain(|id, _| retained.contains(id));
+    if sweep {
+        let result = prune_orphan_handles(root, &retained, lock, &mut hints);
+        hints.retry_handles = result.is_err();
+        if let Err(error) = result {
+            failure = Some(error);
+        }
+    }
+    hints
+        .save(lock)
+        .map_err(|e| GatewayError::io("cannot save spool hints", e))?;
+    failure.map_or(Ok(()), Err)
 }
 
-fn load_snapshot(id: &str) -> Result<Snapshot, GatewayError> {
+#[derive(Deserialize)]
+struct HandleReference {
+    schema: String,
+    handle: String,
+    payload: HandleCursor,
+}
+
+#[derive(Deserialize)]
+struct HandleCursor {
+    cursor: String,
+}
+
+fn prune_orphan_handles(
+    root: &Path,
+    retained: &BTreeSet<String>,
+    lock: &fs::File,
+    hints: &mut SpoolHints,
+) -> Result<(), GatewayError> {
+    let directory = root.join("continuations");
+    if !directory.exists() {
+        return Ok(());
+    }
+    ensure_safe_directory(&directory)?;
+    let mut stale = Vec::new();
+    let mut failure = None;
+    let previous = std::mem::take(&mut hints.handles);
+    for entry in fs::read_dir(&directory)
+        .map_err(|error| GatewayError::io("cannot enumerate continuations", error))?
+    {
+        let entry =
+            entry.map_err(|error| GatewayError::io("cannot inspect continuation", error))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(handle) = name
+            .strip_suffix(".json")
+            .filter(|s| parse_continuation_number(s).is_some())
+        else {
+            continue;
+        };
+        let stamp = entry
+            .metadata()
+            .ok()
+            .and_then(|info| Some((info.modified().ok()?, info.len())));
+        if let Some((time, len, id)) = previous.get(handle) {
+            if stamp == Some((*time, *len)) && retained.contains(id) {
+                hints
+                    .handles
+                    .insert(handle.to_owned(), (*time, *len, id.clone()));
+                continue;
+            }
+        }
+        let bytes = match read_safe_snapshot_file(&directory, &name, 1024 * 1024) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                failure = Some(error);
+                continue;
+            }
+        };
+        let Ok(record) = serde_json::from_slice::<HandleReference>(&bytes) else {
+            continue;
+        };
+        if record.schema != CONTINUATION_SCHEMA || record.handle != handle {
+            continue;
+        }
+        let Ok(id) = cursor_snapshot(&record.payload.cursor) else {
+            continue;
+        };
+        if !valid_snapshot_id(&id) {
+            continue;
+        }
+        if retained.contains(&id) {
+            if let Some((time, len)) = stamp {
+                hints.handles.insert(handle.to_owned(), (time, len, id));
+            }
+        } else if matches!(root.join(id).try_exists(), Ok(false)) {
+            stale.push(entry.path());
+        }
+    }
+    if !stale.is_empty() {
+        // Preserve the next number even when all handles (including the latest)
+        // are retired. Never redirect an expired command to the next query.
+        let next = next_continuation_number(&directory, lock)?;
+        save_next_number(lock, next)?;
+        for file in stale {
+            if let Err(error) = fs::remove_file(file) {
+                failure = Some(GatewayError::io("cannot prune expired continuation", error));
+            }
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+fn load_snapshot(id: &str) -> Result<(Snapshot, fs::File), GatewayError> {
     if !valid_snapshot_id(id) {
         return Err(GatewayError::input(
             "snapshot id must be 32 hexadecimal characters",
@@ -1909,7 +2224,8 @@ fn load_snapshot(id: &str) -> Result<Snapshot, GatewayError> {
     FileExt::lock_shared(&lock)
         .map_err(|error| GatewayError::io("cannot lock query spool", error))?;
     let directory = root.join(id);
-    ensure_safe_directory(&directory)?;
+    let lease = pin_snapshot(&directory)?;
+    drop(lock);
     let metadata: Value = serde_json::from_slice(&read_safe_snapshot_file(
         &directory,
         "meta.json",
@@ -1919,24 +2235,40 @@ fn load_snapshot(id: &str) -> Result<Snapshot, GatewayError> {
     let stdout = read_safe_snapshot_file(&directory, "stdout.bin", MAX_STDOUT_BYTES)?;
     let stderr = read_safe_snapshot_file(&directory, "stderr.bin", MAX_STDERR_BYTES)?;
     ensure_safe_directory(&directory)?;
-    if metadata.get("schema").and_then(Value::as_str) != Some("sgy.query.snapshot/v1")
-        || metadata.get("id").and_then(Value::as_str) != Some(id)
+    if metadata.get("id").and_then(Value::as_str) != Some(id)
         || metadata.get("stdout_sha256").and_then(Value::as_str) != Some(&sha256_hex(&stdout))
         || metadata.get("stderr_sha256").and_then(Value::as_str) != Some(&sha256_hex(&stderr))
     {
         return Err(GatewayError::input("query snapshot fingerprint mismatch"));
     }
-    let fd_types = metadata["fd_types"]
-        .as_object()
-        .map(|items| {
-            items
-                .iter()
+    let fd_types = match metadata["schema"].as_str() {
+        Some(FD_SNAPSHOT_SCHEMA) if metadata.get("fd_types").is_none() => {
+            let codes = read_safe_snapshot_file(
+                &directory,
+                "fd-types.bin",
+                stdout.len().div_ceil(2) as u64,
+            )?;
+            if codes.len() != nul_paths(&stdout)?.count()
+                || codes
+                    .iter()
+                    .any(|&code| usize::from(code) >= FD_KINDS.len())
+            {
+                return Err(GatewayError::input("invalid fd snapshot type table"));
+            }
+            FdTypes::Ordered(codes)
+        }
+        Some(LEGACY_SNAPSHOT_SCHEMA) => FdTypes::Legacy(
+            metadata["fd_types"]
+                .as_object()
+                .into_iter()
+                .flatten()
                 .filter_map(|(path, kind)| {
                     kind.as_str().map(|kind| (path.clone(), kind.to_owned()))
                 })
-                .collect()
-        })
-        .unwrap_or_default();
+                .collect(),
+        ),
+        _ => return Err(GatewayError::input("query snapshot identity mismatch")),
+    };
     let query_fingerprint = metadata["query_fingerprint"]
         .as_str()
         .ok_or_else(|| GatewayError::input("query snapshot is missing query_fingerprint"))?
@@ -1960,15 +2292,18 @@ fn load_snapshot(id: &str) -> Result<Snapshot, GatewayError> {
     {
         return Err(GatewayError::input("query snapshot identity mismatch"));
     }
-    Ok(Snapshot {
-        id: id.to_owned(),
-        query_fingerprint,
-        engine_version,
-        native_exit,
-        stdout,
-        stderr,
-        fd_types,
-    })
+    Ok((
+        Snapshot {
+            id: id.to_owned(),
+            query_fingerprint,
+            engine_version,
+            native_exit,
+            stdout,
+            stderr,
+            fd_types,
+        },
+        lease,
+    ))
 }
 
 fn valid_snapshot_id(id: &str) -> bool {
@@ -1992,7 +2327,7 @@ fn persist_continuation(
     }
     ensure_safe_directory(&snapshot_directory)?;
     let continuations = continuation_root(&root)?;
-    let next_number = next_continuation_number(&continuations)?;
+    let next_number = next_continuation_number(&continuations, &lock)?;
     let handle = format!("q{next_number}");
     let payload = json!({
         "handle": handle,
@@ -2038,11 +2373,33 @@ fn persist_continuation(
     drop(staging_file);
     fs::rename(&staging, continuations.join(format!("{handle}.json")))
         .map_err(|error| GatewayError::io("cannot commit continuation record", error))?;
-    prune_continuations(&continuations, next_number)?;
+    save_next_number(&lock, next_number % MAX_CONTINUATION_NUMBER + 1)?;
+    maintenance(prune_continuations(&continuations, next_number));
     Ok(handle)
 }
 
-fn next_continuation_number(root: &Path) -> Result<u64, GatewayError> {
+// The existing lock file also holds a bounded allocation hint. Existing
+// records remain authoritative on an upgrade, a crash or a counter wrap.
+fn save_next_number(mut lock: &fs::File, number: u64) -> Result<(), GatewayError> {
+    lock.rewind()
+        .and_then(|()| lock.write_all(&number.to_le_bytes()))
+        .map_err(|error| GatewayError::io("cannot advance continuation number", error))
+}
+
+fn next_continuation_number(root: &Path, mut lock: &fs::File) -> Result<u64, GatewayError> {
+    let mut bytes = [0_u8; 8];
+    let hint = lock
+        .rewind()
+        .and_then(|()| lock.read_exact(&mut bytes))
+        .ok()
+        .map(|()| u64::from_le_bytes(bytes))
+        .filter(|n| (1..=MAX_CONTINUATION_NUMBER).contains(n));
+    if let Some(number) = hint {
+        let candidate = root.join(format!("q{number}.json"));
+        if fs::symlink_metadata(candidate).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            return Ok(number);
+        }
+    }
     let used = fs::read_dir(root)
         .map_err(|error| GatewayError::io("cannot enumerate continuations", error))?
         .filter_map(Result::ok)
@@ -2056,18 +2413,14 @@ fn next_continuation_number(root: &Path) -> Result<u64, GatewayError> {
         .filter(|number| *number <= MAX_CONTINUATION_NUMBER)
         .collect::<BTreeSet<_>>();
     let highest = used.iter().next_back().copied().unwrap_or(0);
-    let first = if highest == MAX_CONTINUATION_NUMBER {
-        1
-    } else {
-        highest + 1
-    };
+    let first = hint.unwrap_or(highest % MAX_CONTINUATION_NUMBER + 1);
     (first..=MAX_CONTINUATION_NUMBER)
         .chain(1..first)
         .find(|number| !used.contains(number))
         .ok_or_else(|| GatewayError::input("continuation handle space is exhausted"))
 }
 
-fn load_continuation(handle: &str) -> Result<GatewayCommand, GatewayError> {
+fn load_continuation(handle: &str) -> Result<(GatewayCommand, fs::File), GatewayError> {
     parse_continuation_number(handle)
         .ok_or_else(|| GatewayError::input("continuation handle must use the form q<number>"))?;
     let root = spool_root()?;
@@ -2129,7 +2482,7 @@ fn load_continuation(handle: &str) -> Result<GatewayCommand, GatewayError> {
     if !snapshot_directory.exists() {
         return Err(expired_continuation(handle));
     }
-    ensure_safe_directory(&snapshot_directory)?;
+    let lease = pin_snapshot(&snapshot_directory)?;
     let native_argv = payload
         .get("native_argv")
         .and_then(Value::as_array)
@@ -2149,35 +2502,38 @@ fn load_continuation(handle: &str) -> Result<GatewayCommand, GatewayError> {
     let adaptive_model_token_budget = optional_bool("adaptive_model_token_budget").unwrap_or(false);
     let stored_limit = number("limit")?;
     let stored_model_token_budget = number("model_token_budget")?;
-    Ok(GatewayCommand {
-        backend,
-        operation: GatewayOperation::Exec,
-        engine: Some(PathBuf::from(string("engine")?)),
-        cwd: Some(PathBuf::from(string("cwd")?)),
-        view: string("view")?,
-        limit: if adaptive_limit {
-            adaptive_page_limit(continuation_depth)
-        } else {
-            stored_limit
+    Ok((
+        GatewayCommand {
+            backend,
+            operation: GatewayOperation::Exec,
+            engine: Some(PathBuf::from(string("engine")?)),
+            cwd: Some(PathBuf::from(string("cwd")?)),
+            view: string("view")?,
+            limit: if adaptive_limit {
+                adaptive_page_limit(continuation_depth)
+            } else {
+                stored_limit
+            },
+            max_text_chars: number("max_text_chars")?,
+            model_token_budget: if adaptive_model_token_budget {
+                adaptive_token_budget(continuation_depth)
+            } else {
+                stored_model_token_budget
+            },
+            adaptive_limit,
+            adaptive_model_token_budget,
+            continuation_depth,
+            auto_complete: false,
+            output: OutputFormat::Model,
+            receipt: "auto".to_owned(),
+            artifact_out: None,
+            snapshot: None,
+            after: Some(cursor),
+            force: false,
+            native_argv,
         },
-        max_text_chars: number("max_text_chars")?,
-        model_token_budget: if adaptive_model_token_budget {
-            adaptive_token_budget(continuation_depth)
-        } else {
-            stored_model_token_budget
-        },
-        adaptive_limit,
-        adaptive_model_token_budget,
-        continuation_depth,
-        auto_complete: false,
-        output: OutputFormat::Model,
-        receipt: "auto".to_owned(),
-        artifact_out: None,
-        snapshot: None,
-        after: Some(cursor),
-        force: false,
-        native_argv,
-    })
+        lease,
+    ))
 }
 
 fn adaptive_page_limit(depth: usize) -> usize {
@@ -2222,11 +2578,13 @@ fn prune_continuations(root: &Path, newest: u64) -> Result<(), GatewayError> {
         }
     });
     let remove_count = entries.len().saturating_sub(MAX_CONTINUATION_ENTRIES);
+    let mut failure = None;
     for (_, entry) in entries.into_iter().take(remove_count) {
-        fs::remove_file(entry.path())
-            .map_err(|error| GatewayError::io("cannot prune continuation", error))?;
+        if let Err(error) = fs::remove_file(entry.path()) {
+            failure = Some(GatewayError::io("cannot prune continuation", error));
+        }
     }
-    Ok(())
+    failure.map_or(Ok(()), Err)
 }
 
 fn parse_continuation_number(handle: &str) -> Option<u64> {
@@ -2264,7 +2622,19 @@ fn read_safe_snapshot_file(
     max_bytes: u64,
 ) -> Result<Vec<u8>, GatewayError> {
     let path = directory.join(name);
-    let metadata = fs::symlink_metadata(&path)
+    safe_snapshot_file(&path, max_bytes)?;
+    let bytes = fs::read(&path)
+        .map_err(|error| GatewayError::io("cannot read query snapshot file", error))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(GatewayError::input(
+            "query snapshot file exceeded its read bound",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn safe_snapshot_file(path: &Path, max_bytes: u64) -> Result<(), GatewayError> {
+    let metadata = fs::symlink_metadata(path)
         .map_err(|error| GatewayError::io("cannot inspect query snapshot file", error))?;
     if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > max_bytes {
         return Err(GatewayError::input(
@@ -2281,19 +2651,16 @@ fn read_safe_snapshot_file(
             ));
         }
     }
-    let bytes = fs::read(&path)
-        .map_err(|error| GatewayError::io("cannot read query snapshot file", error))?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(GatewayError::input(
-            "query snapshot file exceeded its read bound",
-        ));
-    }
-    Ok(bytes)
+    Ok(())
 }
 
 fn ensure_safe_directory(path: &Path) -> Result<(), GatewayError> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| GatewayError::io("cannot inspect query snapshot", error))?;
+    check_directory(&metadata)
+}
+
+fn check_directory(metadata: &fs::Metadata) -> Result<(), GatewayError> {
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return Err(GatewayError::input(
             "query snapshot is not a safe directory",
@@ -2354,51 +2721,43 @@ fn render_fd(
     snapshot: &Snapshot,
     offset: usize,
 ) -> Result<Projection, GatewayError> {
-    let paths = parse_nul_paths(&snapshot.stdout)?;
+    let (paths, total) = path_window(&snapshot.stdout, command, offset)?;
     if command.view == "summary" {
         if offset != 0 {
             return Err(GatewayError::input("summary view does not accept a cursor"));
         }
         return Ok(Projection {
-            value: json!({"summary":{"paths":paths.len()}}),
-            model: format!("paths {}", paths.len()),
-            displayed: paths.len(),
-            total: paths.len(),
+            value: json!({"summary":{"paths":total}}),
+            model: format!("paths {total}"),
+            displayed: total,
+            total,
             view: "summary".to_owned(),
             display_complete: true,
         });
     }
-    if offset > paths.len() {
-        return Err(GatewayError::input(
-            "cursor offset exceeds the snapshot result set",
-        ));
-    }
     let roots = fd_roots(&command.native_argv, cwd);
-    let effective_limit = direct_fd_complete_limit(command, &paths, &roots, &snapshot.fd_types)
-        .unwrap_or(command.limit);
-    let maximum_end = paths.len().min(offset.saturating_add(effective_limit));
+    let types = snapshot.fd_types.window(&paths, offset);
+    let effective_limit = if total == paths.len() {
+        direct_fd_complete_limit(command, &paths, &roots, &types).unwrap_or(command.limit)
+    } else {
+        command.limit
+    };
+    let maximum_end = paths.len().min(effective_limit);
     let end = if command.output == OutputFormat::Model && command.view != "lossless" {
         model_page_end(
-            offset,
+            0,
             maximum_end,
             command.model_token_budget,
             |candidate_end| {
-                let (model, _) = render_fd_model(
-                    command,
-                    &paths[offset..candidate_end],
-                    &roots,
-                    &snapshot.fd_types,
-                );
+                let (model, _) = render_fd_model(command, &paths[..candidate_end], &roots, &types);
                 model_text_cost(&model)
             },
         )
     } else {
         maximum_end
     };
-    let page = &paths[offset..end];
-    let flat = json!({"paths":page.iter().map(|path| json!({"path":path,"type":snapshot.fd_types.get(path).map(String::as_str).unwrap_or("unknown")})).collect::<Vec<_>>()});
-    let tree = render_fd_tree(page, &snapshot.fd_types, &roots);
-    let (model, model_view) = render_fd_model(command, page, &roots, &snapshot.fd_types);
+    let page = &paths[..end];
+    let (model, model_view) = render_fd_model(command, page, &roots, &types);
     let chosen = match command.view.as_str() {
         "lossless" => "lossless",
         "auto" => model_view.as_str(),
@@ -2407,16 +2766,18 @@ fn render_fd(
         other => other,
     };
     let value = match chosen {
-        "tree" => tree,
-        _ => flat,
+        "tree" => render_fd_tree(page, &types, &roots),
+        _ => {
+            json!({"paths":page.iter().map(|path| json!({"path":path,"type":types.get(path).map(String::as_str).unwrap_or("unknown")})).collect::<Vec<_>>()})
+        }
     };
     Ok(Projection {
         value,
         model,
         displayed: page.len(),
-        total: paths.len(),
+        total,
         view: chosen.to_owned(),
-        display_complete: end >= paths.len(),
+        display_complete: offset + end == total,
     })
 }
 
@@ -2490,25 +2851,47 @@ fn decode_native_paths(bytes: &[u8]) -> Result<&str, GatewayError> {
     ))
 }
 
-fn parse_nul_paths(bytes: &[u8]) -> Result<Vec<String>, GatewayError> {
-    let mut paths = Vec::new();
-    for raw in decode_native_paths(bytes)?
+fn nul_paths(bytes: &[u8]) -> Result<impl Iterator<Item = &str>, GatewayError> {
+    Ok(decode_native_paths(bytes)?
         .split('\0')
-        .filter(|value| !value.is_empty())
-    {
-        let normalized = raw.replace('\\', "/");
-        paths.push(
-            normalized
-                .strip_prefix("./")
-                .unwrap_or(&normalized)
-                .trim_end_matches('/')
-                .to_owned(),
-        );
-    }
-    Ok(paths)
+        .filter(|value| !value.is_empty()))
 }
 
-fn path_type(cwd: &Path, path: &str) -> &'static str {
+fn normalize_path_record(raw: &str) -> String {
+    raw.strip_prefix("./")
+        .or_else(|| raw.strip_prefix(".\\"))
+        .unwrap_or(raw)
+        .trim_end_matches(['/', '\\'])
+        .replace('\\', "/")
+}
+
+fn path_window(
+    bytes: &[u8],
+    command: &GatewayCommand,
+    offset: usize,
+) -> Result<(Vec<String>, usize), GatewayError> {
+    let limit = match (command.backend, command.view.as_str()) {
+        (_, "summary") => 0,
+        (GatewayBackend::Fd, "auto") => candidate_limit(command, offset),
+        _ => command.limit,
+    };
+    let mut paths = Vec::new();
+    let mut total = 0;
+    for path in nul_paths(bytes)? {
+        if total >= offset && paths.len() < limit {
+            paths.push(normalize_path_record(path));
+        }
+        total += 1;
+    }
+    if offset > total && command.view != "summary" {
+        return Err(GatewayError::input(
+            "cursor offset exceeds the snapshot result set",
+        ));
+    }
+    Ok((paths, total))
+}
+
+fn path_type_code(cwd: &Path, path: &str) -> u8 {
     let native = Path::new(path);
     let candidate = if native.is_absolute() {
         native.to_path_buf()
@@ -2516,11 +2899,11 @@ fn path_type(cwd: &Path, path: &str) -> &'static str {
         cwd.join(native)
     };
     match fs::symlink_metadata(candidate) {
-        Ok(meta) if meta.file_type().is_symlink() => "link",
-        Ok(meta) if meta.is_dir() => "dir",
-        Ok(meta) if meta.is_file() => "file",
-        Ok(_) => "other",
-        Err(_) => "unknown",
+        Ok(meta) if meta.file_type().is_symlink() => 3,
+        Ok(meta) if meta.is_dir() => 2,
+        Ok(meta) if meta.is_file() => 1,
+        Ok(_) => 4,
+        Err(_) => 0,
     }
 }
 
@@ -3051,39 +3434,32 @@ fn render_rg_files(
     snapshot: &Snapshot,
     offset: usize,
 ) -> Result<Projection, GatewayError> {
-    let files = parse_nul_paths(&snapshot.stdout)?;
+    let (files, total) = path_window(&snapshot.stdout, command, offset)?;
     if command.view == "summary" {
         if offset != 0 {
             return Err(GatewayError::input("summary view does not accept a cursor"));
         }
         return Ok(Projection {
-            value: json!({"summary":{"files":files.len()}}),
-            model: format!("files {}", files.len()),
-            displayed: files.len(),
-            total: files.len(),
+            value: json!({"summary":{"files":total}}),
+            model: format!("files {total}"),
+            displayed: total,
+            total,
             view: "summary".to_owned(),
             display_complete: true,
         });
     }
-    if offset > files.len() {
-        return Err(GatewayError::input(
-            "cursor offset exceeds the snapshot result set",
-        ));
-    }
-    let maximum_end = files.len().min(offset.saturating_add(command.limit));
+    let maximum_end = files.len();
     let end = if command.output == OutputFormat::Model && command.view != "lossless" {
         model_page_end(
-            offset,
+            0,
             maximum_end,
             command.model_token_budget,
-            |candidate_end| {
-                model_text_cost(&render_paths_adaptive_model(&files[offset..candidate_end]))
-            },
+            |candidate_end| model_text_cost(&render_paths_adaptive_model(&files[..candidate_end])),
         )
     } else {
         maximum_end
     };
-    let page = &files[offset..end];
+    let page = &files[..end];
     let chosen = if command.view == "lossless" {
         "lossless"
     } else {
@@ -3093,9 +3469,35 @@ fn render_rg_files(
         value: json!({"files":page}),
         model: render_paths_adaptive_model(page),
         displayed: page.len(),
-        total: files.len(),
+        total,
         view: chosen.to_owned(),
-        display_complete: end >= files.len(),
+        display_complete: offset + end == total,
+    })
+}
+
+// Validate all native lines, materialize only the requested window.
+fn finish_rg_window(
+    command: &GatewayCommand,
+    offset: usize,
+    total: usize,
+    records: &mut Vec<Value>,
+    render: fn(&[Value]) -> String,
+) -> Result<String, GatewayError> {
+    if offset > total {
+        return Err(GatewayError::input(
+            "cursor offset exceeds the snapshot result set",
+        ));
+    }
+    if command.output == OutputFormat::Model && command.view != "lossless" {
+        let end = model_page_end(0, records.len(), command.model_token_budget, |n| {
+            model_text_cost(&render(&records[..n]))
+        });
+        records.truncate(end);
+    }
+    Ok(if machine_output(command, &command.view) {
+        String::new()
+    } else {
+        render(records)
     })
 }
 
@@ -3107,6 +3509,8 @@ fn render_rg_counts(
     let text = std::str::from_utf8(&snapshot.stdout)
         .map_err(|_| GatewayError::input("rg count output was not UTF-8; use --artifact-out"))?;
     let mut records = Vec::new();
+    let mut total = 0;
+    let mut sum = 0_u64;
     for line in text.lines().filter(|line| !line.is_empty()) {
         let mut parts = line.rsplitn(2, ':');
         let count = parts
@@ -3117,60 +3521,44 @@ fn render_rg_counts(
                     "rg count output could not be parsed without losing record boundaries",
                 )
             })?;
-        let path = parts.next();
-        records.push(json!({"path":path,"count":count,"native":line}));
+        if command.view == "summary" {
+            sum = sum
+                .checked_add(count)
+                .ok_or_else(|| GatewayError::input("rg count sum overflow"))?;
+        } else if total >= offset && records.len() < command.limit {
+            records.push(json!({"path":parts.next(),"count":count,"native":line}));
+        }
+        total += 1;
     }
     if command.view == "summary" {
         if offset != 0 {
             return Err(GatewayError::input("summary view does not accept a cursor"));
         }
         return Ok(Projection {
-            value: json!({"summary":{"records":records.len(),"sum":records.iter().filter_map(|record| record["count"].as_u64()).sum::<u64>()}}),
-            model: format!(
-                "records {} sum {}",
-                records.len(),
-                records
-                    .iter()
-                    .filter_map(|record| record["count"].as_u64())
-                    .sum::<u64>()
-            ),
-            displayed: records.len(),
-            total: records.len(),
+            value: json!({"summary":{"records":total,"sum":sum}}),
+            model: format!("records {total} sum {sum}"),
+            displayed: total,
+            total,
             view: "summary".to_owned(),
             display_complete: true,
         });
     }
-    if offset > records.len() {
-        return Err(GatewayError::input(
-            "cursor offset exceeds the snapshot result set",
-        ));
-    }
-    let maximum_end = records.len().min(offset.saturating_add(command.limit));
-    let end = if command.output == OutputFormat::Model && command.view != "lossless" {
-        model_page_end(
-            offset,
-            maximum_end,
-            command.model_token_budget,
-            |candidate_end| {
-                model_text_cost(&render_rg_counts_model(&records[offset..candidate_end]))
-            },
-        )
-    } else {
-        maximum_end
-    };
-    let page = &records[offset..end];
-    let chosen = if command.view == "lossless" {
+    let model = finish_rg_window(command, offset, total, &mut records, render_rg_counts_model)?;
+    let displayed = records.len();
+    let mut value = Map::new();
+    value.insert("counts".to_owned(), Value::Array(records));
+    let view = if command.view == "lossless" {
         "lossless"
     } else {
         "counts"
     };
     Ok(Projection {
-        value: json!({"counts":page}),
-        model: render_rg_counts_model(page),
-        displayed: page.len(),
-        total: records.len(),
-        view: chosen.to_owned(),
-        display_complete: end >= records.len(),
+        value: Value::Object(value),
+        model,
+        displayed,
+        total,
+        view: view.to_owned(),
+        display_complete: offset + displayed == total,
     })
 }
 
@@ -3209,65 +3597,62 @@ fn render_rg_vimgrep(
     let text = std::str::from_utf8(&snapshot.stdout)
         .map_err(|_| GatewayError::input("rg vimgrep output was not UTF-8; use --artifact-out"))?;
     let mut records = Vec::new();
+    let mut total = 0;
+    let mut text_complete = true;
+    let lossless = command.view == "lossless";
     for line in text.lines() {
         let Some((path, line_number, column, body)) = split_vimgrep(line) else {
             return Err(GatewayError::input(
                 "rg vimgrep output could not be parsed without losing path or position",
             ));
         };
-        let lossless = command.view == "lossless";
-        records.push(json!({"path":path.replace('\\', "/"),"line":line_number,"column":column,"text":if lossless { body.to_owned() } else { truncate_chars(body, command.max_text_chars) },"text_complete":lossless || body.chars().count() <= command.max_text_chars}));
+        let index = total;
+        total += 1;
+        if command.view == "summary" {
+            continue;
+        }
+        let keep = index >= offset && records.len() < command.limit;
+        // The receipt describes the whole capture, including off-page lines.
+        let cut = if !lossless && (keep || text_complete) {
+            body.char_indices()
+                .nth(command.max_text_chars)
+                .map(|(byte, _)| byte)
+        } else {
+            None
+        };
+        text_complete &= cut.is_none();
+        if keep {
+            let text = cut.map_or_else(|| body.to_owned(), |end| format!("{}…", &body[..end]));
+            records.push(json!({"path":path.replace('\\', "/"),"line":line_number,"column":column,"text":text,"text_complete":cut.is_none()}));
+        }
     }
     if command.view == "summary" {
         if offset != 0 {
             return Err(GatewayError::input("summary view does not accept a cursor"));
         }
         return Ok(Projection {
-            value: json!({"summary":{"matches":records.len()},"text_complete":false}),
-            model: format!("matches {}", records.len()),
-            displayed: records.len(),
-            total: records.len(),
+            value: json!({"summary":{"matches":total},"text_complete":false}),
+            model: format!("matches {total}"),
+            displayed: total,
+            total,
             view: "summary".to_owned(),
             display_complete: true,
         });
     }
-    if offset > records.len() {
-        return Err(GatewayError::input(
-            "cursor offset exceeds the snapshot result set",
-        ));
-    }
-    let maximum_end = records.len().min(offset.saturating_add(command.limit));
-    let end = if command.output == OutputFormat::Model && command.view != "lossless" {
-        model_page_end(
-            offset,
-            maximum_end,
-            command.model_token_budget,
-            |candidate_end| model_text_cost(&render_vimgrep_model(&records[offset..candidate_end])),
-        )
-    } else {
-        maximum_end
-    };
-    let page = &records[offset..end];
-    let chosen = if command.view == "lossless" {
-        "lossless"
-    } else {
-        "locations"
-    };
-    let text_complete = records
-        .iter()
-        .all(|record| record["text_complete"].as_bool() == Some(true));
-    let value = if chosen == "lossless" {
-        json!({"records":page,"text_complete":text_complete})
-    } else {
-        json!({"locations":page,"text_complete":text_complete})
-    };
+    let model = finish_rg_window(command, offset, total, &mut records, render_vimgrep_model)?;
+    let displayed = records.len();
+    let mut value = Map::new();
+    let key = if lossless { "records" } else { "locations" };
+    value.insert(key.to_owned(), Value::Array(records));
+    value.insert("text_complete".to_owned(), Value::Bool(text_complete));
+    let view = if lossless { "lossless" } else { "locations" };
     Ok(Projection {
-        value,
-        model: render_vimgrep_model(page),
-        displayed: page.len(),
-        total: records.len(),
-        view: chosen.to_owned(),
-        display_complete: end >= records.len(),
+        value: Value::Object(value),
+        model,
+        displayed,
+        total,
+        view: view.to_owned(),
+        display_complete: offset + displayed == total,
     })
 }
 
@@ -3456,41 +3841,19 @@ fn render_rg(
     snapshot: &Snapshot,
     offset: usize,
 ) -> Result<Projection, GatewayError> {
-    if command.view == "lossless" {
-        let events = parse_rg_all_events(&snapshot.stdout)?;
-        if offset > events.len() {
-            return Err(GatewayError::input(
-                "cursor offset exceeds the snapshot result set",
-            ));
-        }
-        let end = events.len().min(offset.saturating_add(command.limit));
-        return Ok(Projection {
-            value: json!({"events":&events[offset..end]}),
-            model: String::new(),
-            displayed: end - offset,
-            total: events.len(),
-            view: "lossless".to_owned(),
-            display_complete: end >= events.len(),
-        });
-    }
-    let events = parse_rg_records(&snapshot.stdout)?;
-
+    let RgPage {
+        events,
+        total,
+        paths,
+        matches,
+    } = parse_rg_page(&snapshot.stdout, command, offset)?;
     if command.view == "summary" {
         if offset != 0 {
             return Err(GatewayError::input("summary view does not accept a cursor"));
         }
-        let matches = events
-            .iter()
-            .filter(|event| event["type"] == "match")
-            .count();
-        let files = events
-            .iter()
-            .filter(|event| event["type"] == "match")
-            .filter_map(|event| event["path"].as_str())
-            .collect::<BTreeSet<_>>()
-            .len();
+        let files = paths.len();
         return Ok(Projection {
-            value: json!({"summary":{"events":events.len(),"matches":matches,"files":files}}),
+            value: json!({"summary":{"events":total,"matches":matches,"files":files}}),
             model: format!("matches {matches} files {files}"),
             displayed: matches,
             total: matches,
@@ -3498,117 +3861,117 @@ fn render_rg(
             display_complete: true,
         });
     }
-
-    if command.view == "files" {
-        let files = events
-            .iter()
-            .filter(|event| event["type"] == "match")
-            .filter_map(|event| event["path"].as_str())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        if offset > files.len() {
-            return Err(GatewayError::input(
-                "cursor offset exceeds the snapshot result set",
-            ));
-        }
-        let end = files.len().min(offset.saturating_add(command.limit));
-        return Ok(Projection {
-            value: json!({"files":&files[offset..end]}),
-            model: render_path_tree_model(
-                &files[offset..end]
-                    .iter()
-                    .map(|path| (*path).to_owned())
-                    .collect::<Vec<_>>(),
-            )
-            .filter(|tree| {
-                model_representation_key(tree)
-                    < model_representation_key(&files[offset..end].join("\n"))
-            })
-            .unwrap_or_else(|| files[offset..end].join("\n")),
-            displayed: end - offset,
-            total: files.len(),
-            view: "files".to_owned(),
-            display_complete: end >= files.len(),
-        });
-    }
-
-    if command.view == "locations" {
-        let locations = events
-            .iter()
-            .filter(|event| event["type"] == "match")
-            .map(|event| json!({"path":event["path"],"line":event["line_number"],"absolute_offset":event["absolute_offset"],"submatches":event["submatches"]}))
-            .collect::<Vec<_>>();
-        if offset > locations.len() {
-            return Err(GatewayError::input(
-                "cursor offset exceeds the snapshot result set",
-            ));
-        }
-        let maximum_end = locations.len().min(offset.saturating_add(command.limit));
-        let match_events = events
-            .iter()
-            .filter(|event| event["type"] == "match")
-            .collect::<Vec<_>>();
-        let end = if command.output == OutputFormat::Model {
-            model_page_end(
-                offset,
-                maximum_end,
-                command.model_token_budget,
-                |candidate_end| {
-                    model_text_cost(&render_rg_locations_adaptive_model(
-                        &match_events[offset..candidate_end],
-                    ))
-                },
-            )
-        } else {
-            maximum_end
-        };
-        return Ok(Projection {
-            value: json!({"locations":&locations[offset..end]}),
-            model: render_rg_locations_adaptive_model(&match_events[offset..end]),
-            displayed: end - offset,
-            total: locations.len(),
-            view: "locations".to_owned(),
-            display_complete: end >= locations.len(),
-        });
-    }
-
-    if offset > events.len() {
+    let total = if command.view == "files" {
+        paths.len()
+    } else {
+        total
+    };
+    if offset > total {
         return Err(GatewayError::input(
             "cursor offset exceeds the snapshot result set",
         ));
     }
-    let (effective_limit, effective_budget, effective_max_text_chars) =
-        direct_rg_complete_policy(command, &events);
-    let maximum_end = events.len().min(offset.saturating_add(effective_limit));
-    let end = if command.output == OutputFormat::Model {
-        model_page_end(offset, maximum_end, effective_budget, |candidate_end| {
-            let (model, _) = render_rg_adaptive_model(
-                &events[offset..candidate_end],
-                &command.view,
-                effective_max_text_chars,
-            );
+    if command.view == "files" {
+        let files: Vec<_> = paths.into_iter().skip(offset).take(command.limit).collect();
+        return Ok(Projection {
+            value: json!({"files":files}),
+            model: render_paths_adaptive_model(&files),
+            displayed: files.len(),
+            total,
+            view: "files".to_owned(),
+            display_complete: offset + files.len() == total,
+        });
+    }
+    if command.view == "lossless" {
+        let displayed = events.len();
+        let mut value = Map::new();
+        value.insert("events".into(), Value::Array(events));
+        return Ok(Projection {
+            value: Value::Object(value),
+            model: String::new(),
+            displayed,
+            total,
+            view: "lossless".to_owned(),
+            display_complete: offset + displayed == total,
+        });
+    }
+    if command.view == "locations" {
+        let refs: Vec<_> = events.iter().collect();
+        let displayed = if command.output == OutputFormat::Model {
+            model_page_end(0, refs.len(), command.model_token_budget, |end| {
+                model_text_cost(&render_rg_locations_adaptive_model(&refs[..end]))
+            })
+        } else {
+            refs.len()
+        };
+        let model = if machine_output(command, "locations") {
+            String::new()
+        } else {
+            render_rg_locations_adaptive_model(&refs[..displayed])
+        };
+        let mut value = Map::new();
+        if machine_output(command, "locations") {
+            let locations = events.into_iter().take(displayed).map(|mut event| {
+                let mut location = json!({"path":event["path"],"line":event["line_number"],"absolute_offset":event["absolute_offset"]});
+                location["submatches"] = event["submatches"].take();
+                location
+            }).collect();
+            value.insert("locations".into(), Value::Array(locations));
+        }
+        return Ok(Projection {
+            value: Value::Object(value),
+            model,
+            displayed,
+            total,
+            view: "locations".to_owned(),
+            display_complete: offset + displayed == total,
+        });
+    }
+    // The direct-completion policy can only consider the entire result.
+    let (limit, budget, max_chars) = if events.len() == total {
+        direct_rg_complete_policy(command, &events)
+    } else {
+        (
+            command.limit,
+            command.model_token_budget,
+            command.max_text_chars,
+        )
+    };
+    let maximum = events.len().min(limit);
+    let displayed = if command.output == OutputFormat::Model {
+        model_page_end(0, maximum, budget, |end| {
+            let (model, _) = render_rg_adaptive_model(&events[..end], &command.view, max_chars);
             model_text_cost(&model)
         })
     } else {
-        maximum_end
+        maximum
     };
-    let page = &events[offset..end];
-    let grouped = render_rg_grouped(page, effective_max_text_chars);
-    let records = render_rg_records(page, effective_max_text_chars);
-    let (model, chosen) = render_rg_adaptive_model(page, &command.view, effective_max_text_chars);
-    let value = match chosen {
-        "grouped" => grouped,
-        "records" => records,
-        _ => grouped,
+    let page = &events[..displayed];
+    let (model, chosen) = render_rg_adaptive_model(page, &command.view, max_chars);
+    let value = if machine_output(command, chosen) {
+        render_rg_machine(events.into_iter().take(displayed), chosen, max_chars)
+    } else {
+        let cut = page
+            .iter()
+            .filter(|event| {
+                event["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim_end_matches(['\r', '\n'])
+                    .chars()
+                    .nth(max_chars)
+                    .is_some()
+            })
+            .count();
+        json!({"text_truncated_records":cut})
     };
     Ok(Projection {
         value,
         model,
-        displayed: page.len(),
-        total: events.len(),
+        displayed,
+        total,
         view: chosen.to_owned(),
-        display_complete: end >= events.len(),
+        display_complete: offset + displayed == total,
     })
 }
 
@@ -3687,85 +4050,212 @@ fn render_rg_adaptive_model<'a>(
         .unwrap_or_else(|| (String::new(), requested_view))
 }
 
-fn parse_rg_all_events(bytes: &[u8]) -> Result<Vec<Value>, GatewayError> {
+#[derive(Default)]
+struct RgPage {
+    events: Vec<Value>,
+    total: usize,
+    paths: BTreeSet<String>,
+    matches: usize,
+}
+
+fn candidate_limit(command: &GatewayCommand, offset: usize) -> usize {
+    if command.auto_complete
+        && command.output == OutputFormat::Model
+        && command.view == "auto"
+        && offset == 0
+    {
+        command.limit.max(DIRECT_COMPLETE_MAX_UNITS)
+    } else {
+        command.limit
+    }
+}
+
+// Borrow the large fields from the capture. Summary and off-page records
+// still validate JSON syntax and byte encoding without expanding submatches.
+#[derive(Deserialize)]
+struct RgEvent<'a> {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default, borrow)]
+    data: RgData<'a>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RgData<'a> {
+    #[serde(borrow)]
+    path: RgText<'a>,
+    #[serde(borrow)]
+    lines: RgText<'a>,
+    line_number: Option<u64>,
+    absolute_offset: Option<u64>,
+    #[serde(borrow)]
+    submatches: Option<&'a RawValue>,
+}
+
+#[derive(Default, Deserialize)]
+struct RgText<'a> {
+    #[serde(borrow)]
+    text: Option<&'a RawValue>,
+    bytes: Option<serde::de::IgnoredAny>,
+}
+
+fn rg_field(raw: Option<&RawValue>) -> Result<Value, GatewayError> {
+    raw.map_or(Ok(Value::Null), |field| {
+        serde_json::from_str(field.get())
+            .map_err(|error| GatewayError::input(format!("invalid rg field: {error}")))
+    })
+}
+
+fn rg_ranges(raw: Option<&RawValue>) -> Result<String, GatewayError> {
+    use std::fmt::Write as _;
+    #[derive(Deserialize)]
+    struct Span {
+        start: Option<u64>,
+        end: Option<u64>,
+    }
+    let Some(raw) = raw else {
+        return Ok(String::new());
+    };
+    let spans: Vec<Span> = serde_json::from_str(raw.get())
+        .map_err(|error| GatewayError::input(format!("invalid rg ranges: {error}")))?;
+    let mut ranges = String::new();
+    for Span { start, end } in spans {
+        if let (Some(start), Some(end)) = (start, end) {
+            if !ranges.is_empty() {
+                ranges.push(',');
+            }
+            write!(ranges, "{start}-{end}").expect("write to String");
+        }
+    }
+    Ok(ranges)
+}
+
+// Validate the whole stream, even after the page is full. Keep the original
+// bytes for exact cursors, but materialize records only for this window.
+fn parse_rg_page(
+    bytes: &[u8],
+    command: &GatewayCommand,
+    offset: usize,
+) -> Result<RgPage, GatewayError> {
     let text = std::str::from_utf8(bytes).map_err(|_| {
         GatewayError::input("rg machine output was not UTF-8; use --artifact-out for native bytes")
     })?;
-    let mut output = Vec::new();
+    let view = command.view.as_str();
+    let limit = candidate_limit(command, offset);
+    let mut page = RgPage::default();
     for (index, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
-        let event: Value = serde_json::from_str(line).map_err(|error| {
+        let invalid_event = |error| {
             GatewayError::input(format!(
                 "invalid rg JSON event at line {}: {error}",
                 index + 1
             ))
-        })?;
-        output.push(event);
-    }
-    Ok(output)
-}
-
-fn parse_rg_records(bytes: &[u8]) -> Result<Vec<Value>, GatewayError> {
-    let events = parse_rg_all_events(bytes)?;
-    let mut output = Vec::new();
-    for event in events {
-        let kind = event["type"].as_str().unwrap_or("unknown");
+        };
+        let keep = page.total >= offset && page.events.len() < limit;
+        if view == "lossless" {
+            if keep {
+                page.events
+                    .push(serde_json::from_str(line).map_err(invalid_event)?);
+            } else {
+                serde_json::from_str::<serde::de::IgnoredAny>(line).map_err(invalid_event)?;
+            }
+            page.total += 1;
+            continue;
+        }
+        let event: RgEvent<'_> = serde_json::from_str(line).map_err(invalid_event)?;
+        let kind = event.kind.as_str();
         if !matches!(kind, "match" | "context") {
             continue;
         }
-        let data = &event["data"];
-        if data["path"].get("bytes").is_some() || data["lines"].get("bytes").is_some() {
+        let data = event.data;
+        if data.path.bytes.is_some() || data.lines.bytes.is_some() {
             return Err(GatewayError::input(
                 "rg returned byte-encoded path or text; request an explicit artifact/raw mode",
             ));
         }
-        output.push(json!({"type":kind,"path":data["path"]["text"],"line_number":data["line_number"],"absolute_offset":data["absolute_offset"],"text":data["lines"]["text"],"submatches":data["submatches"]}));
+        if view == "locations" && kind != "match" {
+            continue;
+        }
+        page.total += 1;
+        if matches!(view, "files" | "summary") {
+            if kind == "match" {
+                page.matches += 1;
+                if let Value::String(path) = rg_field(data.path.text)? {
+                    page.paths.insert(path);
+                }
+            }
+        } else if keep {
+            let mut row = json!({"type":kind,"line_number":data.line_number});
+            row["path"] = rg_field(data.path.text)?;
+            if view != "locations" {
+                row["text"] = rg_field(data.lines.text)?;
+            }
+            if view == "locations" && command.output == OutputFormat::Model {
+                row["ranges"] = Value::String(rg_ranges(data.submatches)?);
+            }
+            if machine_output(command, view) {
+                row["absolute_offset"] = Value::from(data.absolute_offset);
+                row["submatches"] = rg_field(data.submatches)?;
+            }
+            page.events.push(row);
+        }
     }
-    Ok(output)
+    Ok(page)
 }
 
-fn render_rg_grouped(events: &[Value], max_chars: usize) -> Value {
+fn render_rg_machine(events: impl Iterator<Item = Value>, view: &str, max_chars: usize) -> Value {
     let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let mut records = Vec::new();
     let mut truncated = 0;
-    for event in events {
-        let path = event["path"]
-            .as_str()
-            .unwrap_or("<unknown>")
-            .replace('\\', "/");
+    for mut event in events {
         let original = event["text"]
             .as_str()
             .unwrap_or("")
             .trim_end_matches(['\r', '\n']);
-        let was_truncated = original.chars().count() > max_chars;
+        let was_truncated = original.chars().nth(max_chars).is_some();
         let text = truncate_chars(original, max_chars);
         if was_truncated {
             truncated += 1;
         }
-        groups.entry(path).or_default().push(json!({"kind":event["type"],"line":event["line_number"],"absolute_offset":event["absolute_offset"],"text":text,"submatches":event["submatches"]}));
-    }
-    json!({"groups":groups,"text_truncated_records":truncated,"text_complete":truncated == 0})
-}
-
-fn render_rg_records(events: &[Value], max_chars: usize) -> Value {
-    let mut records = Vec::with_capacity(events.len());
-    let mut truncated = 0;
-    for event in events {
-        let original = event["text"]
-            .as_str()
-            .unwrap_or("")
-            .trim_end_matches(['\r', '\n']);
-        let was_truncated = original.chars().count() > max_chars;
-        if was_truncated {
-            truncated += 1;
+        let submatches = event["submatches"].take();
+        if view == "records" {
+            let mut record = json!({
+                "type":event["type"], "path":event["path"], "line_number":event["line_number"],
+                "absolute_offset":event["absolute_offset"], "text":text
+            });
+            record["submatches"] = submatches;
+            records.push(record);
+        } else {
+            let path = event["path"]
+                .as_str()
+                .unwrap_or("<unknown>")
+                .replace('\\', "/");
+            let mut record = json!({"kind":event["type"], "line":event["line_number"],
+                "absolute_offset":event["absolute_offset"], "text":text});
+            record["submatches"] = submatches;
+            groups.entry(path).or_default().push(record);
         }
-        records.push(json!({
-            "type":event["type"],"path":event["path"],"line_number":event["line_number"],
-            "absolute_offset":event["absolute_offset"],"text":truncate_chars(original, max_chars),"submatches":event["submatches"]
-        }));
     }
-    json!({"records":records,"text_truncated_records":truncated,"text_complete":truncated == 0})
+    let mut result = Map::new();
+    if view == "records" {
+        result.insert("records".into(), Value::Array(records));
+    } else {
+        result.insert(
+            "groups".into(),
+            Value::Object(
+                groups
+                    .into_iter()
+                    .map(|(path, rows)| (path, Value::Array(rows)))
+                    .collect(),
+            ),
+        );
+    }
+    result.insert("text_truncated_records".into(), Value::from(truncated));
+    result.insert("text_complete".into(), Value::Bool(truncated == 0));
+    Value::Object(result)
 }
 
 fn render_rg_grouped_model(events: &[Value], max_chars: usize) -> String {
@@ -3846,19 +4336,7 @@ fn render_rg_locations_model(events: &[&Value]) -> String {
                 .unwrap_or("<unknown>")
                 .replace('\\', "/");
             let line = event["line_number"].as_u64().unwrap_or(0);
-            let ranges = event["submatches"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|range| {
-                    Some(format!(
-                        "{}-{}",
-                        range["start"].as_u64()?,
-                        range["end"].as_u64()?
-                    ))
-                })
-                .collect::<Vec<_>>()
-                .join(",");
+            let ranges = event["ranges"].as_str().unwrap_or("");
             if ranges.is_empty() {
                 format!("{path}:{line}")
             } else {
@@ -3880,19 +4358,7 @@ fn rg_location_annotations(events: &[&Value]) -> Vec<(String, Vec<String>)> {
             groups.push((path, Vec::new()));
         }
         let line = event["line_number"].as_u64().unwrap_or(0);
-        let ranges = event["submatches"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|range| {
-                Some(format!(
-                    "{}-{}",
-                    range["start"].as_u64()?,
-                    range["end"].as_u64()?
-                ))
-            })
-            .collect::<Vec<_>>()
-            .join(",");
+        let ranges = event["ranges"].as_str().unwrap_or("");
         let annotation = if ranges.is_empty() {
             line.to_string()
         } else {
@@ -4550,7 +5016,8 @@ mod tests {
         assert!(directory.path().join("q130.json").exists());
         assert!(directory.path().join("unmanaged.txt").exists());
         assert_eq!(
-            next_continuation_number(directory.path()).expect("next handle"),
+            next_continuation_number(directory.path(), &tempfile::tempfile().expect("lock"))
+                .expect("next handle"),
             131
         );
     }
@@ -4564,7 +5031,8 @@ mod tests {
                 .expect("continuation fixture");
         }
         assert_eq!(
-            next_continuation_number(directory.path()).expect("wrapped handle"),
+            next_continuation_number(directory.path(), &tempfile::tempfile().expect("lock"))
+                .expect("wrapped handle"),
             1
         );
 
@@ -4576,7 +5044,8 @@ mod tests {
             .exists());
         assert!(directory.path().join("q1.json").exists());
         assert_eq!(
-            next_continuation_number(directory.path()).expect("next wrapped handle"),
+            next_continuation_number(directory.path(), &tempfile::tempfile().expect("lock"))
+                .expect("next wrapped handle"),
             2
         );
         assert_eq!(
@@ -4603,6 +5072,59 @@ mod tests {
     }
 
     #[test]
+    fn byte_pruning_retires_only_orphaned_handles_without_immediate_reuse() {
+        let dir = tempfile::tempdir().expect("spool");
+        let root = dir.path();
+        let lock = open_spool_lock(root).expect("lock file");
+        FileExt::lock_exclusive(&lock).expect("lock");
+        let handles = continuation_root(root).expect("handles");
+        let live = "a".repeat(32);
+        let expired = "b".repeat(32);
+        for (id, handle) in [(&live, "q6"), (&expired, "q7")] {
+            let path = root.join(id);
+            fs::create_dir(&path).expect("snapshot");
+            fs::write(path.join("stdout.bin"), [0; 30]).expect("out");
+            fs::write(path.join("fd-types.bin"), [1; 10]).expect("types");
+            let record = json!({"schema":CONTINUATION_SCHEMA, "handle":handle,
+                "payload":{"cursor":make_cursor(id,"flat",1)}});
+            fs::write(handles.join(format!("{handle}.json")), record.to_string()).expect("handle");
+        }
+        fs::write(handles.join("unmanaged.txt"), "keep").expect("other");
+        prune_spool(root, &live, 70, &lock).expect("byte limit");
+        assert!(root.join(&live).exists());
+        assert!(!root.join(expired).exists());
+        assert!(handles.join("q6.json").exists());
+        assert!(!handles.join("q7.json").exists());
+        assert!(handles.join("unmanaged.txt").exists());
+        assert_eq!(
+            next_continuation_number(&handles, &lock).expect("new number"),
+            8
+        );
+    }
+
+    #[test]
+    fn active_snapshot_survives_eviction_until_its_lease_is_released() {
+        let temp = tempfile::tempdir().expect("spool");
+        let root = temp.path();
+        let lock = open_spool_lock(root).expect("lock");
+        let old = "a".repeat(32);
+        let current = "b".repeat(32);
+        for id in [&old, &current] {
+            fs::create_dir(root.join(id)).expect("directory");
+            fs::write(root.join(id).join("meta.json"), b"{}").expect("metadata");
+        }
+        let lease = pin_snapshot(&root.join(&old)).expect("active page");
+        FileExt::lock_exclusive(&lock).expect("publisher");
+        assert!(prune_spool(root, &current, 2, &lock).is_err());
+        assert!(root.join(&old).exists());
+        assert!(SpoolHints::load(&lock).is_some());
+        drop(lease);
+        prune_spool(root, &current, 2, &lock).expect("retry");
+        assert!(!root.join(&old).exists());
+        assert!(root.join(&current).exists());
+    }
+
+    #[test]
     fn snapshot_pruning_ignores_the_continuation_namespace() {
         let directory = tempfile::tempdir().expect("query spool");
         let continuations = directory.path().join("continuations");
@@ -4611,7 +5133,13 @@ mod tests {
             fs::create_dir(directory.path().join(format!("{number:032x}")))
                 .expect("snapshot fixture");
         }
-        prune_spool(directory.path()).expect("snapshot prune");
+        prune_spool(
+            directory.path(),
+            "",
+            MAX_SPOOL_BYTES,
+            &tempfile::tempfile().expect("lock"),
+        )
+        .expect("snapshot prune");
         let snapshots = fs::read_dir(directory.path())
             .expect("spool entries")
             .filter_map(Result::ok)
@@ -4623,8 +5151,10 @@ mod tests {
 
     #[test]
     fn nul_paths_are_normalized_without_sampling() {
-        let paths = parse_nul_paths(b"./src/a.ts\0unicode/\xE6\x96\x87\xE4\xBB\xB6.txt\0")
-            .expect("valid NUL paths");
+        let paths: Vec<_> = nul_paths(b"./src/a.ts\0unicode/\xE6\x96\x87\xE4\xBB\xB6.txt\0")
+            .expect("valid NUL paths")
+            .map(normalize_path_record)
+            .collect();
         assert_eq!(vec!["src/a.ts", "unicode/文件.txt"], paths);
     }
 

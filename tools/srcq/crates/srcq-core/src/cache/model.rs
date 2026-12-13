@@ -150,6 +150,25 @@ pub struct SourceFingerprint {
 
 impl SourceFingerprint {
     pub fn capture(workspace: &Path, requested: &Path) -> Result<Self, crate::cache::CacheError> {
+        Self::capture_into(workspace, requested, None)
+    }
+
+    /// Return exactly the bytes that produced the fingerprint. Ordinary
+    /// fingerprint-only consumers still hash in a fixed-size buffer.
+    pub fn capture_with_bytes(
+        workspace: &Path,
+        requested: &Path,
+    ) -> Result<(Self, Vec<u8>), crate::cache::CacheError> {
+        let mut content = Vec::new();
+        let fingerprint = Self::capture_into(workspace, requested, Some(&mut content))?;
+        Ok((fingerprint, content))
+    }
+
+    fn capture_into(
+        workspace: &Path,
+        requested: &Path,
+        mut content: Option<&mut Vec<u8>>,
+    ) -> Result<Self, crate::cache::CacheError> {
         let canonical_workspace = fs::canonicalize(workspace)
             .map_err(|source| super::io_error("canonicalize cache workspace", workspace, source))?;
         let candidate = if requested.is_absolute() {
@@ -182,6 +201,9 @@ impl SourceFingerprint {
             BufReader::new(File::open(&canonical).map_err(|source| {
                 super::io_error("open fingerprint source", &canonical, source)
             })?);
+        if let Some(output) = &mut content {
+            output.reserve_exact(declared_bytes as usize);
+        }
         let mut hasher = Sha256::new();
         let mut bytes = 0_u64;
         let mut buffer = [0_u8; 64 * 1024];
@@ -209,6 +231,9 @@ impl SourceFingerprint {
                 )));
             }
             hasher.update(&buffer[..count]);
+            if let Some(output) = &mut content {
+                output.extend_from_slice(&buffer[..count]);
+            }
         }
         Ok(Self {
             file: path_text(relative),
